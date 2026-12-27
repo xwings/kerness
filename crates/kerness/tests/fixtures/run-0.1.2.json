@@ -1,0 +1,352 @@
+{
+  "version": 2,
+  "identity": {
+    "gameplan": "work",
+    "topic": "The tide",
+    "participants": [
+      "Ann"
+    ],
+    "orchestrator": "Mod"
+  },
+  "turns": [
+    {
+      "role": "user",
+      "speaker": "",
+      "content": "The tide",
+      "round_idx": 0,
+      "msg_type": "turn"
+    },
+    {
+      "role": "assistant",
+      "speaker": "Mod",
+      "content": "@Ann, look it up.",
+      "round_idx": 1,
+      "msg_type": "orchestrator"
+    }
+  ],
+  "transcript": [
+    {
+      "sender": "Mod",
+      "content": "@Ann, look it up.",
+      "round_idx": 1,
+      "msg_type": "orchestrator"
+    }
+  ],
+  "loop": {
+    "turn_count": 1,
+    "phases": {
+      "index": 0,
+      "round_in_phase": 0,
+      "pending": [
+        "Ann"
+      ],
+      "rounds_run": 0,
+      "exhausted": false
+    },
+    "scheduler": {
+      "stage": {
+        "stage": "participant",
+        "name": "Ann",
+        "instruction": "look it up."
+      },
+      "pending": [],
+      "state": {
+        "turn_count": 1,
+        "consensus_reached": false,
+        "final_summary": "",
+        "fields": {},
+        "rounds_run": 0,
+        "phase_reached": "",
+        "end_reason": "max_turns"
+      },
+      "raw_closing_result": null
+    },
+    "runtime": {
+      "run_id": "853366-1798312746309419111-0",
+      "turn_id": 2,
+      "next_call": 1,
+      "next_event": 8,
+      "started": true,
+      "contract": {
+        "gameplan": "---\nname: work\nagents:\n  participants: {min: 1}\nloop:\n  max_rounds: 1\n---\n\nFind out about the tide.\n",
+        "agents": [
+          {
+            "name": "Ann",
+            "model": "m",
+            "provider": "Scripted",
+            "role": null,
+            "persona": null,
+            "language": null,
+            "system_prompt": null,
+            "effort": "Some(High)",
+            "tools": null,
+            "skills": null,
+            "workspace": null,
+            "memory": null,
+            "resolved_skills": []
+          },
+          {
+            "name": "Mod",
+            "model": "m",
+            "provider": "Scripted",
+            "role": "/usr/lib/python3/kerness/roles/orchestrator.md",
+            "persona": null,
+            "language": null,
+            "system_prompt": null,
+            "effort": "Some(High)",
+            "tools": null,
+            "skills": null,
+            "workspace": null,
+            "memory": null,
+            "resolved_skills": []
+          }
+        ],
+        "tools": [
+          {
+            "name": "cmd",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "command": {
+                  "type": "string",
+                  "description": "Command and arguments to execute."
+                }
+              },
+              "required": [
+                "command"
+              ]
+            },
+            "description": "Run an allowed command without shell interpretation.",
+            "takes_actor": true,
+            "contextual": false
+          },
+          {
+            "name": "read_file",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "description": "Path to the file to read."
+                }
+              },
+              "required": [
+                "path"
+              ]
+            },
+            "description": "Read a file and return its contents.",
+            "takes_actor": true,
+            "contextual": false
+          },
+          {
+            "name": "list_dir",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "description": "Path to the directory."
+                }
+              },
+              "required": [
+                "path"
+              ]
+            },
+            "description": "List entries in a directory.",
+            "takes_actor": true,
+            "contextual": false
+          },
+          {
+            "name": "read_memory",
+            "parameters": {
+              "type": "object",
+              "properties": {}
+            },
+            "description": "Read this session's memory and return it as written.",
+            "takes_actor": true,
+            "contextual": false
+          },
+          {
+            "name": "look",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "what": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Look it up.",
+            "takes_actor": false,
+            "contextual": false
+          }
+        ],
+        "max_rounds": 1,
+        "max_turns": null,
+        "max_tool_iterations": null,
+        "orchestrator_retries": null,
+        "access": "AccessPolicy { approve_prompt: false, auto_approve_prefixes: [], workspace: Some(\"/work\"), agent_workspaces: {}, allowed_commands: [], allowed_command_patterns: [], allowed_files: [], allowed_dirs: [], allowed_hosts: [], trust_skill_bundles: true }",
+        "memory_scope": "/work/memory.md",
+        "memory_write": false,
+        "max_context_tokens": 256000,
+        "tool_results_in_history": false,
+        "prompts": {
+          "Ann": "You are a participant in a structured debate. Be concise."
+        },
+        "orchestrator_prompt": "You are the orchestrator of a work session.\n\nTopic: The tide\n\nParticipants:\n- Ann\n\nYour gameplan:\nFind out about the tide.\n\nRules:\n- To have a participant speak, mention them with @ (e.g. @Ann, present your opening argument)\n- You can give them specific instructions after the @ mention\n- Only call on ONE participant at a time\n- When the session should end, include END_SESSION in your response\n- You control the flow: decide who speaks, when to move phases, when to summarize, when to check consensus\n- You can summarize, comment, redirect, or challenge participants at any point\n- The session ends after 1 rounds (every participant speaking once is one round)\n",
+        "mode": "automatic",
+        "approvals": "external",
+        "result_validation": "strict",
+        "budget": {
+          "max_provider_operations": null,
+          "max_tool_calls": null,
+          "max_tokens": null,
+          "max_cost_microusd": null,
+          "max_elapsed_ms": null,
+          "mode": "hard"
+        },
+        "pricing": [],
+        "binding_version": "",
+        "legacy": false
+      },
+      "active": {
+        "id": 2,
+        "agent": "Ann",
+        "purpose": "turn from Ann",
+        "instruction": "look it up.",
+        "base_prompt": "You are a participant in a structured debate. Be concise.",
+        "state": {
+          "scratch": [
+            {
+              "role": "user",
+              "content": "The tide"
+            },
+            {
+              "role": "assistant",
+              "content": "[Mod] @Ann, look it up."
+            },
+            {
+              "role": "user",
+              "content": "look it up."
+            },
+            {
+              "role": "assistant",
+              "content": "```tool_calls\n[{\"name\": \"look\", \"arguments\": {\"what\": \"tide\"}}]\n```"
+            },
+            {
+              "role": "assistant",
+              "content": "[Tool:look] high at noon"
+            },
+            {
+              "role": "user",
+              "content": "Tool results are available above. Continue."
+            }
+          ],
+          "history_len": 2,
+          "purpose": "turn from Ann",
+          "dialect": "text",
+          "max_tool_iterations": null,
+          "iterations": 1,
+          "invalid": 0,
+          "repeated": 0,
+          "previous": [
+            {
+              "name": "look",
+              "content": "high at noon",
+              "is_error": false
+            }
+          ],
+          "calls": [
+            {
+              "name": "look",
+              "arguments": {
+                "what": "tide"
+              },
+              "id": ""
+            }
+          ],
+          "next_call": 1,
+          "results": [
+            {
+              "name": "look",
+              "content": "high at noon",
+              "is_error": false
+            }
+          ],
+          "response_content": "```tool_calls\n[{\"name\": \"look\", \"arguments\": {\"what\": \"tide\"}}]\n```",
+          "final_text": null,
+          "reason": null,
+          "failure": null,
+          "recorded": []
+        },
+        "needs_fit": false,
+        "overflow_retry": false
+      },
+      "approval": null,
+      "approved": false,
+      "intent": null,
+      "loaded_skills": [],
+      "context": {
+        "Ann": [],
+        "Mod": []
+      },
+      "usage": {
+        "totals": {
+          "provider_operations": 2,
+          "failed_operations": 0,
+          "opaque_operations": 0,
+          "usage": {
+            "input_tokens": null,
+            "output_tokens": null,
+            "total_tokens": null,
+            "cached_input_tokens": null,
+            "cache_creation_input_tokens": null,
+            "reasoning_tokens": null
+          },
+          "cost_microusd": null
+        },
+        "tool_calls": 1,
+        "elapsed_ms": 2,
+        "records": [
+          {
+            "actor": "Mod",
+            "provider": "Scripted",
+            "model": "m",
+            "purpose": "orchestrator turn",
+            "failed": false,
+            "opaque": false,
+            "usage": {
+              "input_tokens": null,
+              "output_tokens": null,
+              "total_tokens": null,
+              "cached_input_tokens": null,
+              "cache_creation_input_tokens": null,
+              "reasoning_tokens": null
+            },
+            "cost_microusd": null
+          },
+          {
+            "actor": "Ann",
+            "provider": "Scripted",
+            "model": "m",
+            "purpose": "turn from Ann",
+            "failed": false,
+            "opaque": false,
+            "usage": {
+              "input_tokens": null,
+              "output_tokens": null,
+              "total_tokens": null,
+              "cached_input_tokens": null,
+              "cache_creation_input_tokens": null,
+              "reasoning_tokens": null
+            },
+            "cost_microusd": null
+          }
+        ]
+      },
+      "terminal": null,
+      "closing": null
+    }
+  },
+  "compactions": 0
+}

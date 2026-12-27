@@ -1,0 +1,17 @@
+name: Something is missing
+description: There is a harness you want to write, and Kerness is in the way.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: task
+    attributes:
+      label: What do you want to get done?
+      description: The task, and who should do what about it. This helps more than the name of a feature.
+    validations:
+      required: true
+  - type: textarea
+    id: sketch
+    attributes:
+      label: How should the file or the code look?
+      description: Write it as if it worked. Leave this empty if you do not know.
+      render: markdown

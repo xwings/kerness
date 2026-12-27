@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: A security problem
+    url: https://github.com/xwings/kerness/security/policy
+    about: Please report it in private.

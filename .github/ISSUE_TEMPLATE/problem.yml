@@ -1,0 +1,26 @@
+name: Something goes wrong
+description: Kerness does something else than it says, or stops.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what should have?
+      description: The command or the lines of code, and what was printed.
+    validations:
+      required: true
+  - type: textarea
+    id: harness
+    attributes:
+      label: The harness
+      description: >-
+        The name of a built-in one, or the file, as short as it can be and still show it.
+        Take out what is nobody's business.
+      render: markdown
+  - type: input
+    id: setup
+    attributes:
+      label: Version, system and model
+      placeholder: kerness 0.2.0 from pip, macOS 26, ollama/qwen3
+    validations:
+      required: true

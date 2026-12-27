@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 828 661" width="828" height="661" role="img" aria-label="git diff | kerness run review: three reviewers read a change at once, and a lead decides on it">
+  <!-- Made by demo.py. The model is scripted, and the rest is what the program does. -->
+  <title>git diff | kerness run review: three reviewers read a change at once, and a lead decides on it</title>
+  <style>
+    text { font: 14px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #E2E8F0;
+      white-space: pre; animation: show .01s backwards }
+    @keyframes show { from { opacity: 0 } to { opacity: 1 } }
+    @media (prefers-reduced-motion: reduce) { text { animation: none } }
+  </style>
+  <rect width="828" height="661" rx="14" fill="#0B1120"/>
+  <text x="26" y="36"><tspan fill="#F59E0B">$</tspan> git diff | kerness run review</text>
+  <text y="68" style="animation-delay:1.05s"><tspan x="26.0" fill="#7C8AA5">Phase 1 of 2: read</tspan></text>
+  <text y="89" style="animation-delay:1.50s"><tspan x="26.0" fill="#7C8AA5">  correctness → search_files page\(</tspan></text>
+  <text y="110" style="animation-delay:1.95s"><tspan x="26.0" fill="#7C8AA5">  safety → read_file pages.py</tspan></text>
+  <text y="131" style="animation-delay:2.40s"><tspan x="26.0" fill="#7C8AA5">  simplicity → read_file pages.py</tspan></text>
+  <text y="173" style="animation-delay:2.85s"><tspan x="26.0" fill="#22D3EE" font-weight="600">● correctness</tspan><tspan x="135.6" fill="#7C8AA5"> · custom/scripted</tspan></text>
+  <text y="194" style="animation-delay:3.30s"><tspan x="26.0">pages.py:3: page 1 now starts at item 20. search.py:4 asks for page 1 first, so nobody</tspan></text>
+  <text y="215" style="animation-delay:3.75s"><tspan x="26.0">ever sees the first 20 results.</tspan></text>
+  <text y="257" style="animation-delay:4.20s"><tspan x="26.0" fill="#E879F9" font-weight="600">● safety</tspan><tspan x="93.4" fill="#7C8AA5"> · custom/scripted</tspan></text>
+  <text y="278" style="animation-delay:4.65s"><tspan x="26.0">Nothing. The numbers come from the program itself.</tspan></text>
+  <text y="320" style="animation-delay:5.10s"><tspan x="26.0" fill="#FBBF24" font-weight="600">● simplicity</tspan><tspan x="127.2" fill="#7C8AA5"> · custom/scripted</tspan></text>
+  <text y="341" style="animation-delay:5.55s"><tspan x="26.0">No test asks for page 1, which is why this went unnoticed.</tspan></text>
+  <text y="383" style="animation-delay:6.00s"><tspan x="26.0" fill="#7C8AA5">Phase 2 of 2: decide</tspan></text>
+  <text y="425" style="animation-delay:6.45s"><tspan x="26.0" fill="#4ADE80" font-weight="600">● lead</tspan><tspan x="76.6" fill="#7C8AA5"> · custom/scripted</tspan></text>
+  <text y="446" style="animation-delay:6.90s"><tspan x="26.0" fill="#7C8AA5">  → read_file pages.py</tspan></text>
+  <text y="488" style="animation-delay:7.35s"><tspan x="26.0">The finding holds: the docstring calls the first page 1, and so does every caller.</tspan></text>
+  <text y="530" style="animation-delay:7.80s"><tspan x="26.0">verdict: changes</tspan></text>
+  <text y="551" style="animation-delay:8.25s"><tspan x="26.0">findings:</tspan></text>
+  <text y="572" style="animation-delay:8.70s"><tspan x="26.0">  - pages.py:3 skips the first 20 items. Take (number - 1) * size again.</tspan></text>
+  <text y="593" style="animation-delay:9.15s"><tspan x="26.0">  - Add a test that asks for page 1.</tspan></text>
+  <text y="635" style="animation-delay:9.60s"><tspan x="26.0" fill="#4ADE80">✓ 4 turns · 8 requests · 4 tool calls · 1.98k tokens · 0 s</tspan></text>
+</svg>
