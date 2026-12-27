@@ -25,8 +25,6 @@ from kerness._core import (
     DEFAULT_CLAUDE_MAX_TOKENS,
     DEFAULT_REQUEST_TIMEOUT_SEC,
     DEFAULT_RETRIES,
-    DEFAULT_TEMPERATURE,
-    DEFAULT_TOP_P,
     OPENAI_BASE_URL,
     OPENROUTER_BASE_URL,
     ProviderCore,
@@ -46,8 +44,6 @@ __all__ = [
     "DEFAULT_CLAUDE_MAX_TOKENS",
     "DEFAULT_REQUEST_TIMEOUT_SEC",
     "DEFAULT_RETRIES",
-    "DEFAULT_TEMPERATURE",
-    "DEFAULT_TOP_P",
     "OPENAI_BASE_URL",
     "OPENROUTER_BASE_URL",
     "ClaudeOAuthProvider",
@@ -202,7 +198,11 @@ class Provider(ABC):
                           purpose: str = "",
                           tools: list["ToolSpec"] | None = None,
                           reasoning_effort: str = "high") -> ProviderResponse:
-        """Send a chat request with automatic retries.
+        """Send a chat request, retrying a failure that could end differently.
+
+        A busy or unreachable service is asked again after a wait.  A rejected
+        key, a malformed request, or a refusal is reported at once, because the
+        same request would fail the same way.
 
         Args:
             model: Model identifier.
@@ -219,7 +219,7 @@ class Provider(ABC):
             ProviderResponse on success.
 
         Raises:
-            ProviderError: If all retries are exhausted.
+            ProviderError: If the failure is final or the retries ran out.
         """
         return self._core.chat_with_retries(
             self, model, messages, purpose, tools, reasoning_effort
@@ -246,8 +246,8 @@ class OpenRouterProvider(Provider):
         retries: int = DEFAULT_RETRIES,
         backoff_sec: float = DEFAULT_BACKOFF_SEC,
         interval_sec: float | None = None,
-        temperature: float = DEFAULT_TEMPERATURE,
-        top_p: float = DEFAULT_TOP_P,
+        temperature: float | None = None,
+        top_p: float | None = None,
         max_tokens: int | None = None,
         app_url: str = "",
         app_name: str = "",
@@ -294,8 +294,8 @@ class OpenAIProvider(Provider):
         retries: int = DEFAULT_RETRIES,
         backoff_sec: float = DEFAULT_BACKOFF_SEC,
         interval_sec: float | None = None,
-        temperature: float = DEFAULT_TEMPERATURE,
-        top_p: float = DEFAULT_TOP_P,
+        temperature: float | None = None,
+        top_p: float | None = None,
         max_tokens: int | None = None,
         output_type: type[Any] | None = None,
         strict_json_schema: bool = True,
@@ -364,8 +364,8 @@ class OpenAIOAuthProvider(OpenAIProvider):
         retries: int = DEFAULT_RETRIES,
         backoff_sec: float = DEFAULT_BACKOFF_SEC,
         interval_sec: float | None = None,
-        temperature: float = DEFAULT_TEMPERATURE,
-        top_p: float = DEFAULT_TOP_P,
+        temperature: float | None = None,
+        top_p: float | None = None,
         max_tokens: int | None = None,
         output_type: type[Any] | None = None,
         strict_json_schema: bool = True,
@@ -390,7 +390,13 @@ class OpenAIOAuthProvider(OpenAIProvider):
 
 
 class ClaudeProvider(Provider):
-    """Anthropic Claude API provider."""
+    """Anthropic Claude API provider.
+
+    ``temperature`` is sent only when set.  Claude models from Opus 4.7 on
+    refuse any request that names one.  ``extra_headers`` and ``extra_body``
+    are merged into every request, for a beta flag or a field this class has no
+    argument for.
+    """
 
     DEFAULT_BASE_URL = CLAUDE_BASE_URL
     tool_dialect = ToolDialect.ANTHROPIC
@@ -403,9 +409,11 @@ class ClaudeProvider(Provider):
         retries: int = DEFAULT_RETRIES,
         backoff_sec: float = DEFAULT_BACKOFF_SEC,
         interval_sec: float | None = None,
-        temperature: float = DEFAULT_TEMPERATURE,
+        temperature: float | None = None,
         max_tokens: int = DEFAULT_CLAUDE_MAX_TOKENS,
         context_window: int | None = None,
+        extra_headers: dict[str, str] | None = None,
+        extra_body: dict[str, Any] | None = None,
     ) -> None:
         self._core = ProviderCore.claude(
             api_key,
@@ -417,6 +425,8 @@ class ClaudeProvider(Provider):
             temperature,
             max_tokens,
             context_window=context_window,
+            extra_headers=extra_headers,
+            extra_body=extra_body,
         )
 
     def chat(self, model: str, messages: list[dict[str, str]],
@@ -441,9 +451,11 @@ class ClaudeOAuthProvider(ClaudeProvider):
         retries: int = DEFAULT_RETRIES,
         backoff_sec: float = DEFAULT_BACKOFF_SEC,
         interval_sec: float | None = None,
-        temperature: float = DEFAULT_TEMPERATURE,
+        temperature: float | None = None,
         max_tokens: int = DEFAULT_CLAUDE_MAX_TOKENS,
         context_window: int | None = None,
+        extra_headers: dict[str, str] | None = None,
+        extra_body: dict[str, Any] | None = None,
     ) -> None:
         self._core = ProviderCore.claude(
             oauth_token,
@@ -456,6 +468,8 @@ class ClaudeOAuthProvider(ClaudeProvider):
             max_tokens,
             True,
             context_window,
+            extra_headers,
+            extra_body,
         )
 
 
@@ -468,7 +482,8 @@ class CustomProvider(Provider):
 
     Args:
         url: Base URL of the API (e.g. ``"https://coding.dashscope.aliyuncs.com/v1"``).
-        api_key: API key for authentication (sent as ``Bearer`` token).
+        api_key: API key for authentication (sent as ``Bearer`` token). Leave it
+            out for a server that wants none, such as one on this machine.
         model_config: Optional dict describing the model — mirrors vendor
             config JSON (``maxTokens``, ``contextWindow``, ``reasoning``,
             ``compat``, etc.). ``maxTokens`` is used as the default for
@@ -479,8 +494,8 @@ class CustomProvider(Provider):
         retries: Number of retry attempts on failure.
         backoff_sec: Base backoff delay between retries.
         interval_sec: Fixed interval between retries (overrides backoff).
-        temperature: Sampling temperature.
-        top_p: Nucleus sampling parameter.
+        temperature: Sampling temperature, sent only when set.
+        top_p: Nucleus sampling parameter, sent only when set.
         max_tokens: Maximum tokens to generate (overrides ``model_config["maxTokens"]``).
         extra_headers: Additional HTTP headers merged into every request.
         extra_body: Additional fields merged into the JSON request body.
@@ -499,14 +514,14 @@ class CustomProvider(Provider):
     def __init__(
         self,
         url: str,
-        api_key: str,
+        api_key: str = "",
         model_config: dict[str, Any] | None = None,
         timeout_sec: int = DEFAULT_REQUEST_TIMEOUT_SEC,
         retries: int = DEFAULT_RETRIES,
         backoff_sec: float = DEFAULT_BACKOFF_SEC,
         interval_sec: float | None = None,
-        temperature: float = DEFAULT_TEMPERATURE,
-        top_p: float = DEFAULT_TOP_P,
+        temperature: float | None = None,
+        top_p: float | None = None,
         max_tokens: int | None = None,
         extra_headers: dict[str, str] | None = None,
         extra_body: dict[str, Any] | None = None,

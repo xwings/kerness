@@ -14,7 +14,8 @@ use std::sync::Arc;
 
 use kerness::agent_runtime::{MAX_INVALID_CALLS, MAX_REPEATED_FAILURES};
 use kerness::compaction::{CHARS_PER_TOKEN, COMPACT_TO_FRACTION};
-use kerness::exec::DEFAULT_TIMEOUT;
+use kerness::exec::{DEFAULT_TIMEOUT, MAX_TIMEOUT};
+use kerness::files::DEFAULT_PAGE_LINES;
 use kerness::gameplan::{list_builtin_gameplans, load_gameplan};
 use kerness::harness::RESERVED_TOOL_NAMES;
 use kerness::memory::{DEFAULT_KEEP_ENTRIES, DEFAULT_MEMORY_BUDGET, ENTRY_SEPARATOR};
@@ -22,12 +23,13 @@ use kerness::persona::{format_persona_for_prompt, list_builtin_personas, load_pe
 use kerness::prompting::MEMORY_STALE_AFTER_DAYS;
 use kerness::provider::{
     CLAUDE_BASE_URL, DEFAULT_BACKOFF_SEC, DEFAULT_CLAUDE_MAX_TOKENS, DEFAULT_REQUEST_TIMEOUT_SEC,
-    DEFAULT_RETRIES, DEFAULT_TEMPERATURE, DEFAULT_TOP_P, OPENAI_BASE_URL, OPENROUTER_BASE_URL,
+    DEFAULT_RETRIES, OPENAI_BASE_URL, OPENROUTER_BASE_URL,
 };
 use kerness::role::{list_builtin_roles, load_role, DEFAULT_ROLE_FILE};
 use kerness::session::{DEFAULT_MAX_CONTEXT_TOKENS, OVERFLOW_RETRY_FRACTION};
 use kerness::sessionfile::SCHEMA_VERSION;
 use kerness::skill::loader::{list_builtin_skills, load_skill};
+use kerness::toolkit::MAX_RESULT_CHARS;
 use kerness::utils::DEFAULT_TERMINATORS;
 use kerness::{
     Agent, Channel, ConsoleChannel, Conversation, Error, Memory, Position, Provider,
@@ -55,7 +57,10 @@ fn the_documented_constants_hold_their_documented_values() {
     assert_eq!(DEFAULT_ROLE_FILE, "participant.md");
     assert_eq!(DEFAULT_TERMINATORS, ["CONSENSUS_REACHED", "END_SESSION"]);
     assert_eq!(RESERVED_TOOL_NAMES, ["Skill"]);
-    assert_eq!(DEFAULT_TIMEOUT.as_secs(), 60);
+    assert_eq!(DEFAULT_TIMEOUT.as_secs(), 120);
+    assert_eq!(MAX_TIMEOUT.as_secs(), 600);
+    assert_eq!(MAX_RESULT_CHARS, 50_000);
+    assert_eq!(DEFAULT_PAGE_LINES, 2_000);
     assert_eq!(ReasoningEffort::default(), ReasoningEffort::High);
     assert_eq!(OPENAI_BASE_URL, "https://api.openai.com/v1");
     assert_eq!(OPENROUTER_BASE_URL, "https://openrouter.ai/api/v1");
@@ -68,12 +73,10 @@ fn the_documented_constants_hold_their_documented_values() {
 /// one place that says which is right.
 #[test]
 fn the_shared_request_defaults_hold() {
-    assert_eq!(DEFAULT_REQUEST_TIMEOUT_SEC, 60);
+    assert_eq!(DEFAULT_REQUEST_TIMEOUT_SEC, 600);
     assert_eq!(DEFAULT_RETRIES, 2);
     assert_eq!(DEFAULT_BACKOFF_SEC, 2.0);
-    assert_eq!(DEFAULT_TEMPERATURE, 1.0);
-    assert_eq!(DEFAULT_TOP_P, 1.0);
-    assert_eq!(DEFAULT_CLAUDE_MAX_TOKENS, 4096);
+    assert_eq!(DEFAULT_CLAUDE_MAX_TOKENS, 32_000);
 }
 
 /// `VERSION` is what the bindings re-export as `kerness.__version__`, so a

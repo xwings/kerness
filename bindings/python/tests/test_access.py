@@ -457,3 +457,23 @@ class TestContainmentWorkspace:
         assert manager.check_path("list", ".") == Path.cwd().resolve()
         with pytest.raises(AccessDeniedError):
             manager.check_path("list", str(tmp_path))
+
+
+class TestWriting:
+    def test_what_may_be_written_crosses_the_boundary(self, tmp_path):
+        """The rules are the kernel's, and tested there. What can go wrong here
+        is the field, or one of its two path types, getting lost on the way."""
+        assert AccessPolicy().allowed_writes == []
+        with pytest.raises(AccessDeniedError, match="read-only"):
+            AccessManager(AccessPolicy(workspace=tmp_path)).check_write("a.txt")
+
+        policy = AccessPolicy(workspace=tmp_path, allowed_writes=["src", tmp_path / "docs"])
+        manager = AccessManager(policy)
+        assert manager.check_write("src/a.py") == (tmp_path / "src/a.py").resolve()
+        assert manager.check_write(tmp_path / "docs/a.md") == (tmp_path / "docs/a.md").resolve()
+        with pytest.raises(AccessDeniedError, match="Writable: src, docs"):
+            manager.check_write("a.py", actor="Alice")
+
+        manager.protect(tmp_path / "src/keep.py")
+        with pytest.raises(AccessDeniedError, match="keeps this file"):
+            manager.check_write("src/keep.py")

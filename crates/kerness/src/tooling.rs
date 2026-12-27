@@ -42,10 +42,25 @@ where
     }
 }
 
+/// Characters the name of a tool may have, at most.
+pub const MAX_TOOL_NAME: usize = 64;
+
+/// *name* with a `_` for whatever providers do not take in the name of a tool:
+/// all but letters, digits, `_` and `-`.
+pub(crate) fn plain_name(name: &str) -> String {
+    name.chars()
+        .map(|c| match c {
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '_' | '-' => c,
+            _ => '_',
+        })
+        .collect()
+}
+
 /// A tool an agent may call.
 #[derive(Clone)]
 pub struct ToolSpec {
-    /// Identifier the model uses.
+    /// Identifier the model uses: letters, digits, `_` and `-`, and no more than
+    /// [`MAX_TOOL_NAME`] of them.
     pub name: String,
     /// What it does, shown to the model.
     pub description: String,
@@ -133,6 +148,13 @@ impl ToolCall {
     pub fn invalid(error: impl Into<String>) -> Self {
         let mut arguments = Arguments::new();
         arguments.insert("error".into(), Value::String(error.into()));
+        ToolCall::new(INVALID_CALL, arguments)
+    }
+
+    /// A call standing in for one that must not run, answered with *message*.
+    pub(crate) fn withheld(message: impl Into<String>) -> Self {
+        let mut arguments = Arguments::new();
+        arguments.insert("message".into(), Value::String(message.into()));
         ToolCall::new(INVALID_CALL, arguments)
     }
 
@@ -265,7 +287,7 @@ pub(crate) fn wrap_raw(value: Value) -> Arguments {
 ///
 /// Hand-scanned rather than matched, because the pattern needs a lookbehind to
 /// reject `my_tool_calls:` and the `regex` crate has none.
-fn contains_tool_calls_key(text: &str) -> bool {
+pub(crate) fn contains_tool_calls_key(text: &str) -> bool {
     const KEY: &str = "tool_calls";
     let bytes = text.as_bytes();
     let mut from = 0usize;
@@ -328,20 +350,25 @@ pub(crate) fn extract_fenced_json(text: &str, fence_names: &[&str]) -> String {
 }
 
 /// Format available tools and the text-protocol instructions.
+///
+/// A model that has to write its calls out is often a small one, so it is shown
+/// the least that parses: no ids, and arguments as they are instead of as JSON
+/// within a string.
 pub fn format_tools_prompt(tools: &[ToolSpec]) -> String {
     if tools.is_empty() {
         return String::new();
     }
     let mut lines: Vec<String> = vec![
-        "Available tools (OpenAI function-style):".into(),
-        "- If you need a tool, respond with ONLY a ```tool_calls``` fenced block.".into(),
-        "- Otherwise, respond normally in plain text (no tool_calls).".into(),
-        "- Do NOT use ```json``` fences and do NOT output raw JSON.".into(),
-        "- Do NOT include any extra text outside the tool_calls block when calling tools.".into(),
-        "- cmd runs a single command only. Do NOT use shell operators like &&, |, ;, ||, or redirections.".into(),
-        "- Do NOT use tools for normal text replies. If you can answer in text, answer directly without any tool call.".into(),
-        r#"- Do NOT output empty tool_calls (e.g., {"tool_calls": []})."#.into(),
-        r#"- Format: {"tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "tool_name", "arguments": "{...json...}"}}]}"#.into(),
+        "Available tools:".into(),
+        "- To use one, reply with nothing but this block. What it returns comes back to you, and \
+         you go on from there."
+            .into(),
+        "```tool_calls".into(),
+        r#"{"tool_calls": [{"name": "tool_name", "arguments": {"parameter": "value"}}]}"#.into(),
+        "```".into(),
+        "- Several calls that do not depend on each other go into one block.".into(),
+        "- When you need no tool, answer in plain text and leave the block out.".into(),
+        "- A ```json``` block is for a result you are asked for, never for a call.".into(),
         String::new(),
         "Tool definitions:".into(),
     ];
@@ -376,6 +403,21 @@ mod tests {
         assert_eq!(calls[0].name, "cmd");
         assert_eq!(calls[0].id, "call_1");
         assert_eq!(calls[0].arguments, arguments(json!({"command": "ls"})));
+    }
+
+    #[test]
+    fn the_instructions_show_a_call_that_is_one() {
+        let spec = ToolSpec::new(
+            "ping",
+            "Answers.",
+            json!({"type": "object", "properties": {}}),
+            Arc::new(|_: &Arguments, _: &str| Ok(String::new())),
+        );
+        let prompt = format_tools_prompt(&[spec]);
+        let shown = parse_tool_calls(&prompt);
+        assert_eq!(shown.len(), 1, "{prompt}");
+        assert_eq!(shown[0].name, "tool_name");
+        assert_eq!(shown[0].arguments, arguments(json!({"parameter": "value"})));
     }
 
     #[test]

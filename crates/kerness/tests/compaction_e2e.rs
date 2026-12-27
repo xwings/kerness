@@ -251,17 +251,19 @@ fn a_batch_overflow_compacts_private_history_without_replaying_tools_or_siblings
             let mut requests = self.requests.lock().unwrap();
             requests.push(messages.to_vec());
             if requests.len() == 2 {
-                return Err(Error::ProviderHttp {
-                    status_code: 413,
-                    url: "https://offline.invalid".into(),
-                    body: "context length exceeded".into(),
-                });
+                return Err(Error::http(
+                    413,
+                    "https://offline.invalid",
+                    "context length exceeded",
+                ));
             }
             self.inner.chat(model, messages, tools, effort)
         }
     }
     let temp = TempDir::new("batch-overflow");
-    let path = temp.write("batch.md", "---\nname: batch\nagents:\n  orchestrator: false\n  participants: {min: 2}\nloop:\n  max_concurrent_agents: 2\n  max_rounds: 2\n---\nIndependent tasks.\n");
+    // One tool, so that the arithmetic below is about the conversation rather
+    // than about how many tools a session happens to come with.
+    let path = temp.write("batch.md", "---\nname: batch\nagents:\n  orchestrator: false\n  participants: {min: 2}\nloop:\n  max_concurrent_agents: 2\n  max_rounds: 2\ntools: [record]\n---\nIndependent tasks.\n");
     let summary = ScriptedProvider::new()
         .on("compaction", &["Earlier background summarized."])
         .fallback(&["Bob completed"])
@@ -450,4 +452,314 @@ fn an_ordinary_run_under_the_default_ceiling_never_compacts() {
 fn the_estimate_counts_characters_rather_than_bytes() {
     assert_eq!(estimate_tokens("abcd"), 1);
     assert_eq!(estimate_tokens("é".repeat(4).as_str()), 1);
+}
+
+/// Work, rather than talk: one turn, many tool calls. The shared conversation
+/// stays short while the turn itself outgrows the model, so there is nothing to
+/// summarize and the turn has to make room for itself.
+#[test]
+fn a_long_tool_turn_stays_within_a_small_window() {
+    use kerness::provider::{Provider, ProviderBase, ProviderResponse, ReasoningEffort};
+    use kerness::tooling::{Arguments, ToolSpec};
+    use kerness::{Error, ToolDialect};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Asks for one page after another, and refuses what it cannot hold.
+    struct Small {
+        base: ProviderBase,
+        window: usize,
+        asked: AtomicUsize,
+        refused: AtomicUsize,
+        last: std::sync::Mutex<String>,
+    }
+    const PAGES: usize = 14;
+    impl Provider for Small {
+        fn name(&self) -> &str {
+            "small"
+        }
+        fn base(&self) -> &ProviderBase {
+            &self.base
+        }
+        fn tool_dialect(&self) -> ToolDialect {
+            ToolDialect::Openai
+        }
+        fn chat(
+            &self,
+            _model: &str,
+            messages: &[Value],
+            _tools: Option<&[ToolSpec]>,
+            _effort: ReasoningEffort,
+        ) -> kerness::Result<ProviderResponse> {
+            let request = serde_json::to_string(messages).unwrap();
+            if request.len() > self.window {
+                self.refused.fetch_add(1, Ordering::SeqCst);
+                return Err(Error::http(
+                    400,
+                    "https://offline.invalid",
+                    "context length exceeded",
+                ));
+            }
+            *self.last.lock().unwrap() = request;
+            let page = self.asked.fetch_add(1, Ordering::SeqCst);
+            Ok(if page < PAGES {
+                common::tool_call_reply("page", json!({"number": page}), &format!("call-{page}"))
+            } else {
+                ProviderResponse::text("Read them all.")
+            })
+        }
+    }
+
+    // First where the framework's estimate is right about the window, then
+    // where the model turns out to hold much less than anybody said: less than
+    // the pages together, and less than one of them.
+    let windows = [
+        (30_000, 6_000, 2_000, 0..=0),
+        (12_000, 6_000, 2_000, 2..=9),
+        (16_000, 256_000, 40_000, 2..=5),
+    ];
+    // By the word of an orchestrator, and as one of several at the same time.
+    let flows = [
+        ("{max_rounds: 1, max_turns: 2}", &["Reader"][..]),
+        (
+            "{phases: [{name: read, parallel: true}]}",
+            &["Reader", "Ann"],
+        ),
+    ];
+    let cases = flows
+        .iter()
+        .flat_map(|flow| windows.iter().map(move |case| (flow, case)));
+    for ((flow, readers), (window, told, length, refusals)) in cases {
+        let (window, length) = (*window, *length);
+        let temp = TempDir::new("long-turn");
+        let path = temp.write(
+            "work.md",
+            &format!("---\nname: work\nloop: {flow}\ntools: [page]\n---\nRead.\n"),
+        );
+        let orchestrator = ScriptedProvider::new()
+            .on("orchestrator turn", &["@Reader, read every page."])
+            .fallback(&["END_SESSION"])
+            .shared();
+        let channel = RecordingChannel::new();
+        let mut settings = config(&path.to_string_lossy(), "Read it", orchestrator);
+        settings.channel = Some(channel.clone());
+        settings.max_context_tokens = *told;
+        let mut session = Session::new(settings).unwrap();
+        let mut models = Vec::new();
+        for name in *readers {
+            let model = Arc::new(Small {
+                base: ProviderBase::new(0, 0.0, None),
+                window,
+                asked: AtomicUsize::new(0),
+                refused: AtomicUsize::new(0),
+                last: std::sync::Mutex::new(String::new()),
+            });
+            models.push(model.clone());
+            session
+                .add_agent(Agent {
+                    provider: Some(model),
+                    ..Agent::new(*name).with_model("m")
+                })
+                .unwrap();
+        }
+        if readers.len() == 1 {
+            session
+                .add_agent(Agent::new("Mod").with_model("m").with_role("orchestrator"))
+                .unwrap();
+        }
+        let ran = Arc::new(AtomicUsize::new(0));
+        let counter = ran.clone();
+        session
+            .add_tool(
+                "page",
+                "Read one page",
+                json!({"type": "object", "properties": {"number": {"type": "integer"}}}),
+                Arc::new(move |arguments: &Arguments, _: &str| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Ok(format!(
+                        "page {} {}",
+                        arguments["number"],
+                        "x".repeat(length)
+                    ))
+                }),
+            )
+            .unwrap();
+
+        let case = format!("{flow} with {window}");
+        let result = session.run().expect("the turn fits");
+        let done = result
+            .history
+            .iter()
+            .filter(|m| m.content == "Read them all.");
+        assert_eq!(
+            done.count(),
+            readers.len(),
+            "{case}: not everybody finished"
+        );
+        assert_eq!(ran.load(Ordering::SeqCst), PAGES * readers.len(), "{case}");
+        for model in models {
+            let refused = model.refused.load(Ordering::SeqCst);
+            assert!(refusals.contains(&refused), "{case}: {refused} refused");
+            let last = model.last.lock().unwrap();
+            assert!(!last.contains("page 0 x"), "the oldest result was kept");
+            assert!(last.contains("page 13 x"), "the latest result was lost");
+            assert_eq!(last.matches("\"tool_call_id\"").count(), PAGES);
+        }
+        // It is said once what the model does not take, and what to do about it.
+        let system = channel.system();
+        let said = system.iter().filter(|line| line.contains("--context"));
+        assert_eq!(said.count(), usize::from(*refusals.end() > 0), "{case}");
+    }
+}
+
+/// What is too long is what was asked, so there is nothing to take out, and
+/// nothing to be gained by asking for the same again and again.
+#[test]
+fn a_request_that_cannot_be_shortened_is_sent_once_more_and_no_oftener() {
+    use kerness::provider::{Provider, ProviderBase, ProviderResponse, ReasoningEffort};
+    use kerness::tooling::ToolSpec;
+    use kerness::Error;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Full(ProviderBase, AtomicUsize);
+    impl Provider for Full {
+        fn name(&self) -> &str {
+            "full"
+        }
+        fn base(&self) -> &ProviderBase {
+            &self.0
+        }
+        fn chat(
+            &self,
+            _: &str,
+            _: &[Value],
+            _: Option<&[ToolSpec]>,
+            _: ReasoningEffort,
+        ) -> kerness::Result<ProviderResponse> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            Err(Error::http(
+                400,
+                "https://offline.invalid",
+                "maximum context length is 1000 tokens",
+            ))
+        }
+    }
+
+    for (flow, agents) in [
+        ("{max_rounds: 1}", &["Ann"][..]),
+        ("{phases: [{name: say, parallel: true}]}", &["Ann", "Bob"]),
+    ] {
+        // Whoever has said how little there is needs no advice to say so.
+        for (told, advised) in [(256_000, true), (1_500, false)] {
+            let temp = TempDir::new("full");
+            let text = format!("---\nname: say\nloop: {flow}\ntools: []\n---\nSay it.\n");
+            let path = temp.write("say.md", &text);
+            let provider = Arc::new(Full(ProviderBase::new(0, 0.0, None), AtomicUsize::new(0)));
+            let channel = RecordingChannel::new();
+            let topic = "word ".repeat(2_000);
+            let mut settings = config(&path.to_string_lossy(), &topic, provider.clone());
+            settings.channel = Some(channel.clone());
+            settings.max_context_tokens = told;
+            let mut session = Session::new(settings).unwrap();
+            for name in agents {
+                let agent = Agent::new(*name).with_model("m");
+                session.add_agent(agent).unwrap();
+            }
+            let error = common::refusal(session.run());
+            assert!(error.contains("maximum context length is 1000"), "{error}");
+            let asked = provider.1.load(Ordering::SeqCst);
+            assert_eq!(asked, 2 * agents.len(), "{flow} with {told}");
+            assert_eq!(channel.noted("--context"), advised, "{flow} with {told}");
+        }
+    }
+}
+
+/// Nobody told the session what the model holds, which is the usual state of a
+/// local one, and the default figure is far above it. The provider's refusal is
+/// then the only information there is, and it has to be enough.
+#[test]
+fn a_model_far_smaller_than_the_session_was_told_still_finishes() {
+    use kerness::provider::{Provider, ProviderBase, ProviderResponse, ReasoningEffort};
+    use kerness::tooling::ToolSpec;
+    use kerness::Error;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Cramped {
+        inner: Arc<ScriptedProvider>,
+        refused: AtomicUsize,
+    }
+    impl Provider for Cramped {
+        fn name(&self) -> &str {
+            "cramped"
+        }
+        fn base(&self) -> &ProviderBase {
+            self.inner.base()
+        }
+        fn chat(
+            &self,
+            model: &str,
+            messages: &[Value],
+            tools: Option<&[ToolSpec]>,
+            effort: ReasoningEffort,
+        ) -> kerness::Result<ProviderResponse> {
+            self.chat_with_retries(model, messages, "", tools, effort)
+        }
+        fn chat_with_retries(
+            &self,
+            model: &str,
+            messages: &[Value],
+            purpose: &str,
+            tools: Option<&[ToolSpec]>,
+            effort: ReasoningEffort,
+        ) -> kerness::Result<ProviderResponse> {
+            // The summary of what is dropped has to fit somewhere, and it is a
+            // request like any other; only turns are limited here.
+            let size: usize = messages
+                .iter()
+                .map(|m| m["content"].as_str().unwrap_or_default().len())
+                .sum();
+            if purpose != "compaction" && size > 16_000 {
+                self.refused.fetch_add(1, Ordering::SeqCst);
+                return Err(Error::http(
+                    400,
+                    "https://offline.invalid",
+                    "context length exceeded",
+                ));
+            }
+            self.inner
+                .chat_with_retries(model, messages, purpose, tools, effort)
+        }
+    }
+
+    let temp = TempDir::new("cramped");
+    let path = temp.write(
+        "talk.md",
+        "---\nname: talk\nloop: {max_rounds: 8, max_turns: 40}\ntools: []\n---\nTalk.\n",
+    );
+    let long = "word ".repeat(700);
+    let inner = ScriptedProvider::new()
+        .on("orchestrator turn", &["@Alice, go on."])
+        .on("turn from Alice", &[&long])
+        .on("compaction", &["Alice has said a great deal."])
+        .on("final summary", &["Closed."])
+        .shared();
+    let provider = Arc::new(Cramped {
+        inner: inner.clone(),
+        refused: AtomicUsize::new(0),
+    });
+    let settings = config(&path.to_string_lossy(), "Talk", provider.clone());
+    assert_eq!(settings.max_context_tokens, 256_000);
+    let mut session = Session::new(settings).unwrap();
+    session
+        .add_agent(Agent::new("Alice").with_model("m"))
+        .unwrap();
+    session
+        .add_agent(Agent::new("Mod").with_model("m").with_role("orchestrator"))
+        .unwrap();
+
+    let result = session.run().expect("each refusal is recovered from");
+    assert_eq!(result.rounds_run, 8);
+    assert_eq!(result.final_summary, "Closed.");
+    let refused = provider.refused.load(Ordering::SeqCst);
+    assert!((1..=4).contains(&refused), "refused {refused} time(s)");
 }

@@ -1,10 +1,14 @@
 //! Bounded provider batches. Only immutable requests cross worker threads;
 //! tools, activation selection, conversation commits and observers stay owned
-//! by the calling thread.
+//! by the calling thread. The one exception is the delta sink, which hears each
+//! reply from the thread that is reading it.
+
+use std::sync::mpsc::{self, RecvTimeoutError};
 
 use super::*;
-use crate::conversation::{Conversation, Turn};
+use crate::conversation::Turn;
 use crate::orchestrator::AgentAssignment;
+use crate::stream::GLANCE;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -61,6 +65,20 @@ impl BatchState {
         }
     }
 
+    /// The turns that are still being taken, for a word to those taking them.
+    pub(super) fn open(&mut self) -> impl Iterator<Item = &mut ActiveTurn> {
+        self.pending.iter_mut()
+    }
+
+    /// The turns that have no reply yet.
+    pub(super) fn unfinished(&self) -> Vec<ActiveTurn> {
+        let open = |turn: &&ActiveTurn| {
+            let state = turn.state.as_ref();
+            !state.is_some_and(AgentTurn::is_complete)
+        };
+        self.pending.iter().filter(open).cloned().collect()
+    }
+
     pub(super) fn turn_id(&self, actor: &str) -> Option<u64> {
         self.completed
             .iter()
@@ -88,11 +106,11 @@ impl SessionRun {
                 id: next_id,
                 agent: agent.name.clone(),
                 purpose: format!("turn from {}", agent.name),
-                instruction: Some(assignment.instruction.clone()),
+                instruction: Some(assignment.instruction.clone()).filter(|text| !text.is_empty()),
                 base_prompt: self.session.participant_prompt(agent)?,
                 state: None,
                 needs_fit: true,
-                overflow_retry: false,
+                refusals: 0,
                 loaded_skills: Vec::new(),
                 exchanges: Vec::new(),
                 activation: Some(
@@ -147,7 +165,6 @@ impl SessionRun {
         let history = self.session.conversation.turns().to_vec();
         let history = self.compact_batch_history(&history, available)?;
         self.session.conversation.replace_turns(history.clone());
-        let messages = render(&history);
         let batch = self.batch.as_mut().unwrap();
         for active in &mut batch.pending {
             let agent = self
@@ -157,7 +174,7 @@ impl SessionRun {
                 .find(|agent| agent.name == active.agent)
                 .unwrap();
             active.state = Some(AgentTurn::new(
-                &messages,
+                &render(&history, &active.agent),
                 &active.purpose,
                 active.instruction.as_deref(),
                 self.session.shared.dialect_for(agent),
@@ -270,23 +287,29 @@ impl SessionRun {
             .agents
             .iter()
             .find(|agent| agent.name == active.agent)
+            .cloned()
             .unwrap();
-        let ceiling = self.session.context_ceiling(agent);
-        let overhead = self.usage.with_scope(&agent.name, "compaction", || {
-            self.session.prompt_overhead(agent, &active.base_prompt)
-        })?;
-        if overhead >= ceiling {
+        let refused = active.state.as_ref().unwrap().size();
+        let room = self
+            .usage
+            .clone()
+            .with_scope(&agent.name, "compaction", || {
+                let prompt = &active.base_prompt;
+                self.session.heed_refusal(&agent, prompt, refused)?;
+                self.session.room_for(&agent, prompt)
+            })?;
+        if room == 0 {
             return Err(Error::session("Batch prompt exceeds its context ceiling."));
         }
-        let available =
-            ((ceiling - overhead) as f64 * super::super::OVERFLOW_RETRY_FRACTION) as usize;
+        let available = (room.min(refused) as f64 * super::super::OVERFLOW_RETRY_FRACTION) as usize;
         let history = self.batch.as_ref().unwrap().history.clone().unwrap();
         let fitted = self.compact_batch_history(&history, available)?;
-        active
-            .state
-            .as_mut()
-            .unwrap()
-            .replace_history(&render(&fitted))?;
+        let turn = active.state.as_mut().unwrap();
+        turn.replace_history(&render(&fitted, &active.agent))?;
+        turn.relieve(available, available);
+        if turn.size() >= refused {
+            active.refusals = MAX_REFUSALS;
+        }
         active.needs_fit = false;
         self.batch.as_mut().unwrap().pending[index] = active;
         self.checkpoint()
@@ -294,13 +317,8 @@ impl SessionRun {
 
     fn advance_batch_providers(&mut self) -> Result<()> {
         self.usage.check_next()?;
-        let count = self.batch.as_ref().unwrap().pending.len().min(
-            self.session
-                .gameplan
-                .harness
-                .loop_spec
-                .max_concurrent_agents,
-        );
+        let waiting = self.batch.as_ref().unwrap().pending.len();
+        let count = waiting.min(self.scheduler.concurrency());
         let mut requests = Vec::with_capacity(count);
         for index in 0..count {
             let mut active = self.batch.as_ref().unwrap().pending[index].clone();
@@ -317,6 +335,7 @@ impl SessionRun {
                 .shared
                 .provider_for(&agent)
                 .ok_or_else(|| Error::session("Provider missing."))?;
+            self.make_room(&agent, &active.base_prompt, active.state.as_mut().unwrap())?;
             let messages = self.usage.with_scope(&agent.name, &active.purpose, || {
                 self.session.shared.prompts().messages_for(
                     &agent,
@@ -340,13 +359,17 @@ impl SessionRun {
         let dispatcher = &self.session.dispatcher;
         let usage = &self.usage;
         let control = &self.control;
+        let sink = self.options.delta_sink.as_ref();
         let results = std::thread::scope(|scope| {
             let mut workers = Vec::new();
             let mut failure = None;
+            let (done, finished) = mpsc::channel();
             for (index, mut active, agent, provider, messages, tools) in requests {
+                let done = done.clone();
                 let launched = std::thread::Builder::new().spawn_scoped(scope, move || {
                     if control.is_cancelled() {
-                        return (index, active, Ok(()));
+                        let _ = done.send((index, active, Ok(())));
+                        return;
                     }
                     let mut runner = AgentRunner::new(
                         &agent,
@@ -358,9 +381,12 @@ impl SessionRun {
                     .with_tools(move || tools.clone())
                     .with_strict_errors();
                     let result = usage.with_scope(&agent.name, &active.purpose, || {
-                        runner.advance(active.state.as_mut().unwrap()).map(|_| ())
+                        let (id, purpose) = (active.id, active.purpose.clone());
+                        narrate(control, sink, id, &agent.name, &purpose, || {
+                            runner.advance(active.state.as_mut().unwrap()).map(|_| ())
+                        })
                     });
-                    (index, active, result)
+                    let _ = done.send((index, active, result));
                 });
                 match launched {
                     Ok(worker) => workers.push(worker),
@@ -372,14 +398,23 @@ impl SessionRun {
                     }
                 }
             }
+            drop(done);
             let mut results = Vec::new();
-            for worker in workers {
-                match worker.join() {
+            loop {
+                match finished.recv_timeout(GLANCE) {
                     Ok(result) => results.push(result),
-                    Err(_) => {
-                        failure = Some(Error::session("Batch provider panicked."));
+                    // This may be the only thread that hears it is to stop, and
+                    // asking is how the others get to know.
+                    Err(RecvTimeoutError::Timeout) => {
+                        control.is_cancelled();
                     }
+                    Err(RecvTimeoutError::Disconnected) => break,
                 }
+            }
+            // In the order they were asked, whoever was first to answer.
+            results.sort_by_key(|(index, ..)| *index);
+            if workers.into_iter().any(|worker| worker.join().is_err()) {
+                failure = Some(Error::session("Batch provider panicked."));
             }
             (results, failure)
         });
@@ -392,8 +427,8 @@ impl SessionRun {
                 .exchanges
                 .extend(active.state.as_mut().unwrap().take_recorded());
             match result {
-                Err(error) if error.is_context_overflow() && !active.overflow_retry => {
-                    active.overflow_retry = true;
+                Err(error) if error.is_context_overflow() && active.refusals < MAX_REFUSALS => {
+                    active.refusals += 1;
                     active.needs_fit = true;
                 }
                 Err(error) => {
@@ -401,7 +436,7 @@ impl SessionRun {
                         failure = Some(error);
                     }
                 }
-                Ok(()) => {}
+                Ok(()) => active.refusals = 0,
             }
             finished.push((active.id, active.agent.clone(), active.purpose.clone()));
             self.batch.as_mut().unwrap().pending[index] = active;
@@ -530,16 +565,7 @@ impl SessionRun {
             .and_then(|batch| batch.completed.iter().find(|turn| turn.agent == actor))
         {
             for message in &turn.exchanges {
-                self.session.conversation.raw(
-                    message
-                        .get("role")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default(),
-                    message
-                        .get("content")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default(),
-                );
+                mirror(&mut self.session.conversation, actor, message);
             }
         }
     }
@@ -652,8 +678,7 @@ impl SessionRun {
     }
 }
 
-fn render(turns: &[Turn]) -> Vec<Value> {
-    let mut conversation = Conversation::new();
-    conversation.replace_turns(turns.to_vec());
-    as_values(&conversation.render())
+fn render(turns: &[Turn], viewer: &str) -> Vec<Value> {
+    let messages: Vec<_> = turns.iter().map(|turn| turn.render(viewer)).collect();
+    as_values(&messages)
 }

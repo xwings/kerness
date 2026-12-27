@@ -73,8 +73,9 @@ pub struct RoleConfig {
     /// Where this role sits in the loop. Absent frontmatter means participant,
     /// which is the same answer an agent naming no role at all gets.
     pub position: Position,
-    /// One line saying what the role is for. Not sent to any model; it is what
-    /// `list_builtin_roles` callers and the self-check print.
+    /// One line saying what the role is for. The orchestrator's roster has it
+    /// next to the name of whoever holds the role; the agent itself is sent
+    /// [`RoleConfig::content`].
     pub description: String,
     /// The body. For a participant this is the base system prompt; for an
     /// orchestrator it is the template
@@ -96,8 +97,7 @@ fn roles_dir() -> PathBuf {
 pub fn load_role(path: &str, search: &[PathBuf]) -> Result<RoleConfig> {
     let resolved = resolve_role_path(path, search)?;
     let source = resolved.display().to_string();
-    let text =
-        std::fs::read_to_string(&resolved).map_err(|err| Error::Io(format!("{source}: {err}")))?;
+    let text = assets::read(&resolved).map_err(|err| Error::Io(format!("{source}: {err}")))?;
     let (meta, body) = assets::split_frontmatter(&text, "Role", &source)?;
 
     let stem = resolved
@@ -142,7 +142,7 @@ pub fn role_file(spec: &str, search: &[PathBuf]) -> Result<Option<PathBuf>> {
     let named = format!("{spec}.md");
     Ok(assets::candidates(&named, search, &roles_dir())
         .into_iter()
-        .find(|candidate| candidate.is_file()))
+        .find(|candidate| assets::is_file(candidate)))
 }
 
 /// Resolve a role path to a file that exists.

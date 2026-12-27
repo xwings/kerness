@@ -9,21 +9,47 @@
 //! isolation is the point: the buffer holds tool exchanges in one provider's
 //! message shape, and no other agent should have to read them.
 //!
+//! Within a turn the buffer only ever grows, and every request opens with the
+//! system prompt and tools the turn began with. That is what lets a provider
+//! cache the shared part, and what keeps a model's signed reasoning valid when
+//! it is replayed.
+//!
 //! The caller may limit tool rounds. [`MAX_INVALID_CALLS`] and
 //! [`MAX_REPEATED_FAILURES`] always apply and end only the current turn.
+
+use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
 
 use crate::agent::Agent;
+use crate::compaction::{estimate_message, CHARS_PER_TOKEN};
 use crate::error::{Error, Result};
 use crate::logging;
 use crate::provider::{Provider, ProviderResponse};
+use crate::stream;
 use crate::tooling::{parse_tool_calls, ToolCall, ToolSpec, INVALID_CALL};
 use crate::toolkit::{ToolDispatcher, ToolResult};
-use crate::toolschema::{render_assistant_turn, render_tool_result, ToolDialect};
+use crate::toolschema::{
+    calls_in, clear_tool_result, drop_reasoning, is_tool_result, render_assistant_turn,
+    render_tool_result, shorten_tool_result, ToolDialect,
+};
+use crate::utils::fingerprint;
 
 /// Prompt sent after tool results so the model continues with them in view.
 pub const FOLLOWUP_PROMPT: &str = "Tool results are available above. Continue.";
+
+/// Sent when the last thing said was the agent's own and nothing new was asked
+/// of it. A request has to end with somebody else speaking: current Claude
+/// models refuse one that does not, and others go on writing the old message.
+pub const CONTINUE_PROMPT: &str = "Continue.";
+
+/// The answer to a call the output limit cut short.
+///
+/// Such a call can parse and still be wrong — a file body missing its second
+/// half is a valid string — so none is run, and the model is told why.
+const CUT_OFF: &str = "This was not run: your reply reached the output limit before it was \
+complete. Send the call again on its own with shorter arguments, and split anything long \
+into several calls.";
 
 /// How many consecutive unparseable tool-call blocks to tolerate before giving
 /// up on the turn.
@@ -32,6 +58,22 @@ pub const MAX_INVALID_CALLS: u32 = 3;
 /// How many times an all-error tool round may repeat the previous round's
 /// failures, word for word, before giving up on the turn.
 pub const MAX_REPEATED_FAILURES: u32 = 3;
+
+/// How often a call may give the same result before the model is told. It is not
+/// stopped: waiting for something to change looks just like this.
+const SAME_AGAIN: u32 = 3;
+
+/// Sent with the results of the last round of calls a turn may make. Whatever it
+/// says next is taken for its answer.
+const LAST_ROUND: &str = "That was the last round of tool calls this turn has. Answer now, with \
+what you have.";
+
+/// How many tool results a turn keeps however little room there is. They are
+/// what the model is working from.
+const KEEP_RESULTS: usize = 3;
+
+/// The characters that each of them keeps at least.
+const KEEP_CHARS: usize = 1_000;
 
 /// Why an agent turn stopped. Legacy callers continue to receive its text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -42,6 +84,19 @@ pub enum TurnReason {
     InvalidCalls,
     RepeatedFailures,
     ProviderFailure,
+}
+
+/// What every request of a turn opens with, ahead of the conversation.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Preamble {
+    dialect: ToolDialect,
+    /// The system message as first sent. Memory an agent writes half-way
+    /// through its turn is in the result of the call that wrote it, so holding
+    /// the prompt still costs it nothing.
+    system: Option<Value>,
+    /// The tools offered. These may change: loading a skill can unlock one.
+    tools: Vec<String>,
 }
 
 /// The owned continuation of one agent turn, including every completed tool
@@ -66,6 +121,15 @@ pub struct AgentTurn {
     reason: Option<TurnReason>,
     failure: Option<String>,
     recorded: Vec<Value>,
+    /// How often each call of this turn worked and gave the result it did, by
+    /// the fingerprint of both.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    seen: BTreeMap<String, u32>,
+    #[serde(default)]
+    preamble: Option<Preamble>,
+    /// What was said to the agent while calls of its were out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    asides: Vec<String>,
 }
 
 impl AgentTurn {
@@ -79,6 +143,11 @@ impl AgentTurn {
         let mut scratch = history.to_vec();
         if let Some(instruction) = instruction {
             scratch.push(json!({"role": "user", "content": instruction}));
+        } else if scratch
+            .last()
+            .is_some_and(|message| message["role"] == "assistant")
+        {
+            scratch.push(json!({"role": "user", "content": CONTINUE_PROMPT}));
         }
         Self {
             scratch,
@@ -98,7 +167,39 @@ impl AgentTurn {
             reason: None,
             failure: None,
             recorded: Vec::new(),
+            seen: BTreeMap::new(),
+            preamble: None,
+            asides: Vec::new(),
         }
+    }
+
+    /// Say something to the agent in the middle of its turn.
+    ///
+    /// It reads *text* in the next request, or in the one after its last open
+    /// call has a result: nothing may stand between a call and its result.
+    pub fn steer(&mut self, text: impl Into<String>) {
+        self.asides.push(text.into());
+        if self.pending_call().is_none() {
+            self.hear();
+        }
+    }
+
+    fn hear(&mut self) {
+        for text in std::mem::take(&mut self.asides) {
+            self.scratch.push(json!({"role": "user", "content": text}));
+        }
+    }
+
+    /// Every call of this turn that has its result, oldest first.
+    pub(crate) fn calls_made(&self) -> Vec<ToolCall> {
+        let mut made: Vec<ToolCall> = self.scratch[self.history_len..]
+            .iter()
+            .flat_map(calls_in)
+            .collect();
+        // The last of them may still be out.
+        let open = self.calls.len() - self.next_call;
+        made.truncate(made.len().saturating_sub(open));
+        made
     }
 
     pub fn scratch(&self) -> &[Value] {
@@ -148,7 +249,79 @@ impl AgentTurn {
         self.scratch
             .splice(..self.history_len, history.iter().cloned());
         self.history_len = history.len();
+        // Reasoning was signed for the history that has just been replaced.
+        // With the cache lost as well, there is no reason to hold on to the
+        // old system prompt either.
+        drop_reasoning(&mut self.scratch[self.history_len..]);
+        self.preamble = None;
         Ok(())
+    }
+
+    /// Estimated tokens of every message this turn sends after its system
+    /// prompt.
+    pub(crate) fn size(&self) -> usize {
+        self.scratch.iter().map(estimate_message).sum()
+    }
+
+    /// Clear the oldest tool results until the turn is down to *limit* estimated
+    /// tokens, and return how many results there is less of now.
+    ///
+    /// The shared conversation can be compacted, but a long piece of work is
+    /// one turn, and what fills the window is what its own tools returned. An
+    /// old result has usually served its purpose, and the call that fetched it
+    /// stays in view, so the model can tell what it has lost and fetch it again.
+    ///
+    /// The latest results are only shortened, and only where the turn is still
+    /// above *most* without the old ones.
+    pub(crate) fn relieve(&mut self, limit: usize, most: usize) -> usize {
+        let mut size = self.size();
+        let results: Vec<usize> = (self.history_len..self.scratch.len())
+            .filter(|at| is_tool_result(&mut self.scratch[*at]))
+            .collect();
+        let (old, latest) = results.split_at(results.len().saturating_sub(KEEP_RESULTS));
+        let mut changed = 0;
+        for message in old {
+            if size <= limit {
+                break;
+            }
+            let message = &mut self.scratch[*message];
+            let before = estimate_message(message);
+            if clear_tool_result(message) {
+                size -= before - estimate_message(message).min(before);
+                changed += 1;
+            }
+        }
+        if size > most {
+            changed += self.shorten(latest, most);
+        }
+        if changed > 0 {
+            // Reasoning was signed for the results that are gone.
+            drop_reasoning(&mut self.scratch[self.history_len..]);
+        }
+        changed
+    }
+
+    /// Bring the turn down to *most* estimated tokens by shortening the tool
+    /// *results* in it. What each may keep is the same for all of them, so that
+    /// the short ones stay whole.
+    fn shorten(&mut self, results: &[usize], most: usize) -> usize {
+        let mut sizes: Vec<(usize, usize)> = results
+            .iter()
+            .map(|at| (estimate_message(&self.scratch[*at]), *at))
+            .collect();
+        sizes.sort_unstable();
+        let taken: usize = sizes.iter().map(|(size, _)| size).sum();
+        let mut room = most.saturating_sub(self.size() - taken);
+        let mut changed = 0;
+        for (index, (size, at)) in sizes.iter().enumerate() {
+            let share = room / (sizes.len() - index);
+            room -= share.min(*size);
+            if *size > share {
+                let keep = (share * CHARS_PER_TOKEN).max(KEEP_CHARS);
+                changed += usize::from(shorten_tool_result(&mut self.scratch[*at], keep));
+            }
+        }
+        changed
     }
 
     pub fn snapshot(&self) -> Value {
@@ -201,10 +374,19 @@ impl AgentTurn {
         self.scratch.push(message);
     }
 
+    /// Record what the request that has just been answered opened with.
+    fn settle(&mut self, preamble: Preamble) {
+        if self.preamble.as_ref().is_some_and(|held| *held != preamble) {
+            drop_reasoning(&mut self.scratch[self.history_len..]);
+        }
+        self.preamble = Some(preamble);
+    }
+
     fn accept_response(&mut self, response: &ProviderResponse, dialect: ToolDialect) {
+        let (calls, dialect) = calls_from(response, dialect);
         self.dialect = dialect;
         self.response_content = response.content.clone();
-        self.calls = calls_from(response, dialect);
+        self.calls = calls;
         self.next_call = 0;
         self.results.clear();
         if self.calls.is_empty()
@@ -212,6 +394,13 @@ impl AgentTurn {
                 .max_tool_iterations
                 .is_some_and(|limit| self.iterations >= limit)
         {
+            if response.cut_off() {
+                logging::warning(&format!(
+                    "The reply for {} reached the output limit (stop reason: {}) and ends \
+                     mid-way; raise max_tokens to get all of it",
+                    self.purpose, response.stop_reason
+                ));
+            }
             self.final_text = Some(response.content.clone());
             self.reason = Some(if self.calls.is_empty() {
                 TurnReason::Completed
@@ -278,8 +467,38 @@ impl AgentTurn {
         if self.dialect == ToolDialect::Text {
             self.append(json!({"role": "user", "content": FOLLOWUP_PROMPT}));
         }
+        self.remark();
+        self.hear();
         self.iterations = self.iterations.saturating_add(1);
         Ok(())
+    }
+
+    /// Say what a model tends not to notice about the round it has just had.
+    fn remark(&mut self) {
+        let mut again = Vec::new();
+        for (call, result) in self.calls.iter().zip(&self.results) {
+            if result.is_error {
+                continue;
+            }
+            let arguments = json!(call.arguments).to_string();
+            let mark = fingerprint(&[&call.name, &arguments, &result.content]);
+            let times = self.seen.entry(format!("{mark:016x}")).or_default();
+            *times = times.saturating_add(1);
+            if *times >= SAME_AGAIN {
+                again.push(format!("{} {times} times", call.name));
+            }
+        }
+        if !again.is_empty() {
+            self.asides.push(format!(
+                "Nothing new came of that. In this turn you have called {} with the same \
+                 arguments, and got the same result each time. Use what you have, or try \
+                 something else.",
+                again.join(" and ")
+            ));
+        }
+        if self.max_tool_iterations == Some(self.iterations.saturating_add(1)) {
+            self.asides.push(LAST_ROUND.to_string());
+        }
     }
 }
 
@@ -383,13 +602,17 @@ impl<'a> AgentRunner<'a> {
                 "Accept the pending tool result before advancing the provider",
             ));
         }
+        // Nobody pays for what nobody wants any more.
+        if stream::stopped() {
+            return Err(stream::given_up());
+        }
         let purpose = if turn.iterations == 0 {
             turn.purpose.clone()
         } else {
             format!("{} (tool followup)", turn.purpose)
         };
-        let response = match self.chat(turn.scratch(), &purpose) {
-            Ok(response) => response,
+        let (response, preamble) = match self.ask(turn, &purpose) {
+            Ok(answer) => answer,
             Err(error)
                 if !self.strict_errors && error.is_provider() && !error.is_context_overflow() =>
             {
@@ -406,6 +629,7 @@ impl<'a> AgentRunner<'a> {
         if dialect == ToolDialect::Text && !response.tool_calls.is_empty() {
             dialect = self.provider.tool_dialect();
         }
+        turn.settle(preamble);
         turn.accept_response(&response, dialect);
         self.record_pending(turn);
         Ok(Some(response))
@@ -448,13 +672,62 @@ impl<'a> AgentRunner<'a> {
         }
     }
 
-    fn chat(&self, scratch: &[Value], purpose: &str) -> Result<ProviderResponse> {
-        let messages = (self.messages_for)(self.agent, scratch, &self.base_prompt)?;
-        let tools = match (self.provider.effective_dialect(), self.tools_for.as_ref()) {
+    /// Make the request, and make it over when the endpoint turned out to want
+    /// the other protocol.
+    ///
+    /// An endpoint that refuses tool schemas is asked again without them, by
+    /// the provider, which has no prompt to rewrite. The answer that comes back
+    /// was therefore written by a model that was never told it had tools. This
+    /// happens at most once in a provider's life, and the second request
+    /// describes them in the system prompt.
+    fn ask(&self, turn: &AgentTurn, purpose: &str) -> Result<(ProviderResponse, Preamble)> {
+        let (response, preamble) = self.chat(turn, purpose)?;
+        let offered = preamble.dialect != ToolDialect::Text && !preamble.tools.is_empty();
+        if offered
+            && self.provider.effective_dialect() == ToolDialect::Text
+            && calls_from(&response, preamble.dialect).0.is_empty()
+        {
+            stream::discard();
+            return self.chat(turn, purpose);
+        }
+        Ok((response, preamble))
+    }
+
+    fn chat(&self, turn: &AgentTurn, purpose: &str) -> Result<(ProviderResponse, Preamble)> {
+        let mut messages = (self.messages_for)(self.agent, turn.scratch(), &self.base_prompt)?;
+        let dialect = self.provider.effective_dialect();
+        let tools = match (dialect, self.tools_for.as_ref()) {
             (ToolDialect::Text, _) | (_, None) => None,
             (_, Some(tools_for)) => Some(tools_for()),
         };
-        crate::usage::observe_provider_call(
+        let mut preamble = Preamble {
+            dialect,
+            system: messages
+                .first()
+                .filter(|message| message["role"] == "system")
+                .cloned(),
+            tools: tools
+                .iter()
+                .flatten()
+                .map(|tool| tool.name.clone())
+                .collect(),
+        };
+        // A protocol change rewrites the prompt itself, so only then does the
+        // turn take a new one.
+        if let Some(held) = turn
+            .preamble
+            .as_ref()
+            .filter(|held| held.dialect == dialect)
+        {
+            if let (Some(system), true) = (&held.system, preamble.system.is_some()) {
+                messages[0] = system.clone();
+                preamble.system = Some(system.clone());
+            }
+            if held.tools != preamble.tools {
+                drop_reasoning(&mut messages);
+            }
+        }
+        let response = crate::usage::observe_provider_call(
             self.provider.name(),
             self.agent.model_name(),
             purpose,
@@ -467,20 +740,37 @@ impl<'a> AgentRunner<'a> {
                     self.agent.effort(),
                 )
             },
-        )
+        )?;
+        Ok((response, preamble))
     }
 }
 
-/// Read tool calls from wherever this dialect puts them.
+/// Read tool calls from wherever the model put them, and name the protocol
+/// they arrived in.
 ///
 /// Native calls are authoritative when present. Falling back to the fence
 /// parser regardless is deliberate: a model told about tools natively may still
-/// narrate one in prose, and refusing to read that would strand the turn.
-fn calls_from(response: &ProviderResponse, dialect: ToolDialect) -> Vec<ToolCall> {
-    if dialect != ToolDialect::Text && !response.tool_calls.is_empty() {
-        return response.tool_calls.clone();
+/// narrate one in prose, and refusing to read that would strand the turn. The
+/// answer has to go back the way the question came, though. A native result for
+/// a call written in prose answers an id the API never issued, and is refused.
+fn calls_from(response: &ProviderResponse, dialect: ToolDialect) -> (Vec<ToolCall>, ToolDialect) {
+    if dialect == ToolDialect::Text || response.tool_calls.is_empty() {
+        let mut calls = parse_tool_calls(&response.content);
+        if response.cut_off() {
+            // A block that closed is complete whatever came after it.
+            for call in calls.iter_mut().filter(|call| call.name == INVALID_CALL) {
+                *call = ToolCall::withheld(CUT_OFF);
+            }
+        }
+        return (calls, ToolDialect::Text);
     }
-    parse_tool_calls(&response.content)
+    let withhold = |call: &ToolCall| ToolCall::withheld(CUT_OFF).with_id(call.id.clone());
+    let calls = if response.cut_off() {
+        response.tool_calls.iter().map(withhold).collect()
+    } else {
+        response.tool_calls.clone()
+    };
+    (calls, dialect)
 }
 
 fn no_response(purpose: &str) -> String {
@@ -518,6 +808,98 @@ mod tests {
 
     fn ping() -> Vec<ToolSpec> {
         vec![spec("ping", "pong")]
+    }
+
+    /// A turn whose tools have returned *results*, one call after the other.
+    fn turn_after(dialect: ToolDialect, results: &[String]) -> AgentTurn {
+        let mut turn = AgentTurn::new(
+            &[json!({"role": "user", "content": "topic"})],
+            "turn",
+            Some("Do it."),
+            dialect,
+            None,
+        );
+        for (index, result) in results.iter().enumerate() {
+            let mut response = ProviderResponse::text(call_block("ping"));
+            if dialect != ToolDialect::Text {
+                let call = ToolCall::new("ping", Arguments::new()).with_id(format!("c{index}"));
+                response = ProviderResponse {
+                    content: String::new(),
+                    tool_calls: vec![call],
+                    ..ProviderResponse::text("")
+                };
+            }
+            turn.accept_response(&response, dialect);
+            turn.accept_tool_result(ToolResult {
+                name: "ping".into(),
+                content: result.clone(),
+                is_error: false,
+            })
+            .expect("a result");
+        }
+        turn
+    }
+
+    #[test]
+    fn a_turn_short_of_room_gives_up_its_oldest_results_and_keeps_every_answer() {
+        for dialect in [
+            ToolDialect::Text,
+            ToolDialect::Openai,
+            ToolDialect::Anthropic,
+        ] {
+            let results: Vec<String> = (0..6)
+                .map(|index| format!("result {index} {}", "x".repeat(4_000)))
+                .collect();
+            let mut turn = turn_after(dialect, &results);
+            let messages = turn.scratch().len();
+            let calls = |turn: &AgentTurn| {
+                let text = serde_json::to_string(turn.scratch()).expect("json");
+                (0..6)
+                    .map(|index| text.contains(&format!("result {index} ")))
+                    .collect::<Vec<_>>()
+            };
+
+            let before = turn.size();
+            assert_eq!(turn.relieve(before, before), 0, "{dialect}: there was room");
+            assert_eq!(
+                turn.relieve(before - 1_500, before),
+                2,
+                "{dialect}: no more than it takes"
+            );
+            assert_eq!(calls(&turn), [false, false, true, true, true, true]);
+            assert_eq!(turn.relieve(0, before), 1, "{dialect}: the latest stay");
+            assert_eq!(calls(&turn), [false, false, false, true, true, true]);
+            // Without the old ones it is still twice what it may be.
+            let most = turn.size() / 2;
+            assert_eq!(turn.relieve(0, most), 3, "{dialect}");
+            assert_eq!(calls(&turn), [false, false, false, true, true, true]);
+            let size = turn.size();
+            assert!(
+                (most * 9 / 10..most * 11 / 10).contains(&size),
+                "{size} of {most}"
+            );
+            assert_eq!(turn.scratch().len(), messages, "{dialect}");
+            turn.validate().expect("still a consistent turn");
+        }
+    }
+
+    #[test]
+    fn what_is_long_gives_way_to_what_is_short() {
+        let results = ["a".repeat(30_000), "b".repeat(900), "c".repeat(12_000)];
+        let mut turn = turn_after(ToolDialect::Openai, &results);
+        let kept = |turn: &AgentTurn| {
+            let text = serde_json::to_string(turn.scratch()).expect("json");
+            ["a", "b", "c"].map(|letter| text.matches(&letter.repeat(10)).count() * 10)
+        };
+        assert_eq!(turn.relieve(0, 7_000), 1);
+        let [first, second, third] = kept(&turn);
+        assert_eq!((second, third), (900, 12_000), "two that fit stay whole");
+        assert!((14_500..15_100).contains(&first), "{first}");
+
+        // There is no room at all, and each still says how it begins and ends.
+        assert_eq!(turn.relieve(0, 0), 2);
+        assert_eq!(kept(&turn), [1_000, 900, 1_000]);
+        assert_eq!(turn.relieve(0, 0), 0, "nothing more to give");
     }
 
     /// The agent taking the turn and the dispatcher behind it.
@@ -729,7 +1111,7 @@ mod tests {
         let followup = provider.call(1);
         assert!(followup
             .messages
-            .contains(&json!({"role": "assistant", "content": "[Tool:ping] pong"})));
+            .contains(&json!({"role": "user", "content": "[Tool:ping] pong"})));
         let said = contents(&followup.messages);
         assert_eq!(said.last().expect("a follow-up prompt"), FOLLOWUP_PROMPT);
         assert!(said.contains(&"Open the debate.".to_string()), "{said:?}");
@@ -854,6 +1236,73 @@ mod tests {
             MAX_REPEATED_FAILURES as usize + 5,
             "the repeat guard fired on a succeeding tool"
         );
+    }
+
+    /// Not only the call before: a model can go round in a circle of several.
+    #[test]
+    fn a_model_that_goes_round_in_circles_is_told() {
+        let (first, second) = (call_block("ping"), call_block("now"));
+        let mut replies = [first.as_str(), &second].repeat(3);
+        replies.push("I have seen enough.");
+        let provider = MockProvider::text(&replies);
+        let now = std::sync::atomic::AtomicU32::new(0);
+        let clock = ToolSpec::new(
+            "now",
+            "Say the time.",
+            json!({"type": "object"}),
+            Arc::new(move |_: &Arguments, _: &str| {
+                let tick = now.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(format!("It is {tick}."))
+            }),
+        );
+        let (agent, dispatcher) = fixture(vec![ping().remove(0), clock]);
+        let mut runner = AgentRunner::new(&agent, &provider, messages_for, &dispatcher, "BASE");
+        let mut turn = runner.start(&[], "turn", None);
+        let mut told = Vec::new();
+        while !turn.is_complete() {
+            runner.advance(&mut turn).expect("it is scripted");
+            // Whoever goes on with a saved turn has not forgotten any of it.
+            turn = AgentTurn::from_snapshot(&turn.snapshot()).expect("a whole turn");
+            while let Some(call) = turn.pending_call().cloned() {
+                let result = dispatcher.execute(&call, "A");
+                turn.accept_tool_result(result)
+                    .expect("it answers the call");
+            }
+            told.push(
+                turn.scratch()
+                    .iter()
+                    .filter(|m| m["role"] == "user")
+                    .count(),
+            );
+        }
+        // A result and a prompt to go on in every round, and once the remark.
+        assert_eq!(told, [2, 4, 6, 8, 11, 13, 13]);
+        let said = turn.scratch().iter().map(ToString::to_string);
+        let said: Vec<String> = said.filter(|m| m.contains("Nothing new came")).collect();
+        assert_eq!(said.len(), 1, "the clock did give something new");
+        assert!(said[0].contains("you have called ping 3 times with the same"));
+    }
+
+    #[test]
+    fn the_last_round_of_calls_is_announced() {
+        let block = call_block("ping");
+        let provider = MockProvider::text(&[&block, &block, "With what I have: pong."]);
+        let (agent, dispatcher) = fixture(ping());
+        let mut runner = AgentRunner::new(&agent, &provider, messages_for, &dispatcher, "BASE")
+            .with_max_tool_iterations(2);
+        let mut turn = runner.start(&[], "turn", None);
+        let mut announced = Vec::new();
+        while !turn.is_complete() {
+            runner.advance(&mut turn).expect("it is scripted");
+            if let Some(call) = turn.pending_call().cloned() {
+                let result = dispatcher.execute(&call, "A");
+                turn.accept_tool_result(result)
+                    .expect("it answers the call");
+            }
+            announced.push(turn.scratch().last().unwrap()["content"] == LAST_ROUND);
+        }
+        assert_eq!(turn.reason(), Some(TurnReason::Completed));
+        assert_eq!(announced[..2], [false, true]);
     }
 
     #[test]
@@ -999,11 +1448,7 @@ mod tests {
                 Some(ProviderResponse::text("done after compaction")),
             ],
         );
-        provider.failure = Error::ProviderHttp {
-            status_code: 413,
-            url: "https://provider.test".to_string(),
-            body: "maximum context length".to_string(),
-        };
+        provider.failure = Error::http(413, "https://provider.test", "maximum context length");
         let mut runner = AgentRunner::new(&agent, &provider, messages_for, &dispatcher, "BASE");
         let mut turn = runner.start(
             &[json!({"role":"user", "content":"old history"})],
@@ -1182,11 +1627,11 @@ mod tests {
                     }
                     drop(requests);
                     if model == "fallback" {
-                        return Err(Error::ProviderHttp {
-                            status_code: 400,
-                            url: "https://example.test".into(),
-                            body: "tools are unsupported".into(),
-                        });
+                        return Err(Error::http(
+                            400,
+                            "https://example.test",
+                            "tools are unsupported",
+                        ));
                     }
                     return Ok(ProviderResponse {
                         tool_calls: vec![
@@ -1290,7 +1735,7 @@ mod tests {
             assert!(!fallback.native);
             assert!(fallback
                 .messages
-                .contains(&json!({"role":"assistant", "content":"[Tool:ping] pong"})));
+                .contains(&json!({"role":"user", "content":"[Tool:ping] pong"})));
             assert_eq!(
                 fallback.messages.last().unwrap()["content"],
                 FOLLOWUP_PROMPT
@@ -1354,5 +1799,282 @@ mod tests {
             AgentRunner::new(&agent, &provider, messages_for, &dispatcher, "BASE").with_tools(ping);
 
         assert_eq!(runner.run(&[], "turn", None).expect("a turn"), "done");
+    }
+
+    /// A native reply that asks for *calls*, given as `(id, name)`.
+    fn native(calls: &[(&str, &str)]) -> ProviderResponse {
+        ProviderResponse {
+            tool_calls: calls
+                .iter()
+                .map(|(id, name)| ToolCall::new(*name, Arguments::new()).with_id(*id))
+                .collect(),
+            stop_reason: "tool_use".to_string(),
+            ..ProviderResponse::default()
+        }
+    }
+
+    /// A native result has to name the call it answers. One written in prose has
+    /// no id the API ever issued, so answering it natively is a 400.
+    #[test]
+    fn a_call_written_in_prose_is_answered_in_prose_whatever_the_dialect() {
+        for dialect in [ToolDialect::Openai, ToolDialect::Anthropic] {
+            let provider = MockProvider::new(
+                dialect,
+                vec![
+                    Some(ProviderResponse::text(call_block("ping"))),
+                    Some(ProviderResponse::text("Got pong.")),
+                ],
+            );
+            let (agent, dispatcher) = fixture(ping());
+            let mut runner = AgentRunner::new(&agent, &provider, messages_for, &dispatcher, "BASE")
+                .with_tools(ping);
+
+            assert_eq!(runner.run(&[], "turn", None).expect("a turn"), "Got pong.");
+            let sent = provider.call(1).messages;
+            assert_eq!(
+                sent[1..],
+                [
+                    json!({"role": "assistant", "content": call_block("ping")}),
+                    json!({"role": "user", "content": "[Tool:ping] pong"}),
+                    json!({"role": "user", "content": FOLLOWUP_PROMPT}),
+                ],
+                "{dialect}"
+            );
+        }
+    }
+
+    /// The provider drops the schemas on its own and has no prompt to rewrite,
+    /// so the first answer after a refusal comes from a model that was never
+    /// told it had tools.
+    #[test]
+    fn an_endpoint_that_refuses_schemas_is_asked_again_with_the_tools_described() {
+        struct Refusing {
+            base: ProviderBase,
+            systems: Mutex<Vec<String>>,
+        }
+        impl Provider for Refusing {
+            fn name(&self) -> &str {
+                "Refusing"
+            }
+            fn base(&self) -> &ProviderBase {
+                &self.base
+            }
+            fn tool_dialect(&self) -> ToolDialect {
+                ToolDialect::Openai
+            }
+            fn chat(
+                &self,
+                _: &str,
+                messages: &[Value],
+                tools: Option<&[ToolSpec]>,
+                _: ReasoningEffort,
+            ) -> Result<ProviderResponse> {
+                if tools.is_some() {
+                    return Err(Error::http(400, "https://x", "tools are not supported"));
+                }
+                let system = messages[0]["content"].as_str().unwrap_or_default();
+                self.systems.lock().unwrap().push(system.to_string());
+                Ok(ProviderResponse::text(if !system.contains("TOOLS") {
+                    "I have no tools.".to_string()
+                } else if messages.len() == 1 {
+                    call_block("ping")
+                } else {
+                    "Got pong.".to_string()
+                }))
+            }
+        }
+        let provider = Refusing {
+            base: ProviderBase::new(0, 0.0, None),
+            systems: Mutex::new(Vec::new()),
+        };
+        let (agent, dispatcher) = fixture(ping());
+        let described = |_: &Agent, history: &[Value], base: &str| {
+            let system = if provider.effective_dialect() == ToolDialect::Text {
+                format!("{base} TOOLS")
+            } else {
+                base.to_string()
+            };
+            let mut messages = vec![json!({"role": "system", "content": system})];
+            messages.extend(history.iter().cloned());
+            Ok(messages)
+        };
+        let mut runner =
+            AgentRunner::new(&agent, &provider, described, &dispatcher, "BASE").with_tools(ping);
+
+        assert_eq!(runner.run(&[], "turn", None).expect("a turn"), "Got pong.");
+        assert_eq!(
+            *provider.systems.lock().unwrap(),
+            ["BASE", "BASE TOOLS", "BASE TOOLS"],
+            "one answer is thrown away, once"
+        );
+    }
+
+    #[test]
+    fn a_call_the_output_limit_cut_short_is_not_run() {
+        let half = "```tool_calls\n{\"tool_calls\": [{\"name\": \"pi";
+        for (dialect, reply) in [
+            (
+                ToolDialect::Anthropic,
+                ProviderResponse {
+                    stop_reason: "max_tokens".to_string(),
+                    ..native(&[("a", "ping"), ("b", "ping")])
+                },
+            ),
+            (
+                ToolDialect::Text,
+                ProviderResponse {
+                    stop_reason: "length".to_string(),
+                    ..ProviderResponse::text(half)
+                },
+            ),
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&calls);
+            let tool = ToolSpec::new(
+                "ping",
+                "ping tool",
+                json!({"type": "object", "properties": {}}),
+                Arc::new(move |_: &Arguments, _: &str| {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    Ok("pong".to_string())
+                }),
+            );
+            let provider = MockProvider::new(
+                dialect,
+                vec![Some(reply), Some(ProviderResponse::text("Shorter now."))],
+            );
+            let (agent, dispatcher) = fixture(vec![tool]);
+            let mut runner = AgentRunner::new(&agent, &provider, messages_for, &dispatcher, "BASE")
+                .with_tools(ping);
+
+            assert_eq!(
+                runner.run(&[], "turn", None).expect("a turn"),
+                "Shorter now."
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 0, "{dialect}");
+            let sent = Value::Array(provider.call(1).messages);
+            assert!(
+                sent.to_string().contains("reached the output limit"),
+                "{sent}"
+            );
+            if dialect == ToolDialect::Anthropic {
+                // Both ids are answered. A call with no result is a 400.
+                assert_eq!(sent[2]["content"][0]["tool_use_id"], json!("a"));
+                assert_eq!(sent[3]["content"][0]["tool_use_id"], json!("b"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_finished_call_is_run_even_when_the_words_after_it_were_cut() {
+        let provider = MockProvider::new(
+            ToolDialect::Text,
+            vec![
+                Some(ProviderResponse {
+                    stop_reason: "length".to_string(),
+                    ..ProviderResponse::text(format!("{}and then I", call_block("ping")))
+                }),
+                Some(ProviderResponse::text("Got pong.")),
+            ],
+        );
+        let (agent, dispatcher) = fixture(ping());
+        let mut runner = AgentRunner::new(&agent, &provider, messages_for, &dispatcher, "BASE");
+
+        runner.run(&[], "turn", None).expect("a turn");
+        assert!(contents(&provider.call(1).messages).contains(&"[Tool:ping] pong".to_string()));
+    }
+
+    /// Claude signs its reasoning for the request that produced it: the system
+    /// prompt, the tools, and everything said before.
+    #[test]
+    fn what_a_turn_opens_with_is_held_so_that_replayed_reasoning_stays_valid() {
+        let signed = |id: &str, name: &str| {
+            let raw = json!({"content": [
+                {"type": "thinking", "thinking": "", "signature": id},
+                {"type": "tool_use", "id": id, "name": name, "input": {}},
+            ]});
+            Some(ProviderResponse {
+                raw,
+                ..native(&[(id, name)])
+            })
+        };
+        let provider = MockProvider::new(
+            ToolDialect::Anthropic,
+            vec![
+                signed("one", "ping"),
+                signed("two", "unlock"),
+                signed("three", "ping"),
+                Some(ProviderResponse::text("Done.")),
+            ],
+        );
+        let (agent, dispatcher) = fixture(vec![spec("ping", "pong"), spec("unlock", "open")]);
+        // Memory written during the turn would reach the prompt this way, and
+        // loading a skill would unlock a tool this way.
+        let requests = AtomicUsize::new(0);
+        let drifting = |_: &Agent, history: &[Value], _: &str| {
+            let request = requests.fetch_add(1, Ordering::SeqCst);
+            let mut messages = vec![json!({"role": "system", "content": format!("v{request}")})];
+            messages.extend(history.iter().cloned());
+            Ok(messages)
+        };
+        let mut runner = AgentRunner::new(&agent, &provider, drifting, &dispatcher, "BASE")
+            .with_tools(|| {
+                let mut tools = vec![spec("ping", "pong"), spec("unlock", "open")];
+                if requests.load(Ordering::SeqCst) > 2 {
+                    tools.push(spec("extra", "new"));
+                }
+                tools
+            });
+
+        // Restored between steps, because a run may be suspended between them.
+        assert_eq!(
+            step_to_completion(&mut runner, &dispatcher, TurnReason::Completed).expect("a turn"),
+            "Done."
+        );
+        let signatures = |request: usize| -> Vec<String> {
+            let sent = provider.call(request).messages;
+            assert_eq!(sent[0]["content"], json!("v0"), "request {request}");
+            sent.iter()
+                .filter_map(|message| message["content"].as_array())
+                .flatten()
+                .filter_map(|block| block["signature"].as_str().map(str::to_string))
+                .collect()
+        };
+        assert_eq!(signatures(1), ["one"]);
+        assert!(
+            signatures(2).is_empty(),
+            "the tools changed, so nothing signed under the old ones may go back"
+        );
+        assert_eq!(
+            signatures(3),
+            ["three"],
+            "what is signed under the new tools is good from there on"
+        );
+    }
+
+    #[test]
+    fn a_request_never_ends_on_the_agents_own_words() {
+        let provider = MockProvider::text(&["More."]);
+        let (agent, dispatcher) = fixture(Vec::new());
+        let mut runner = AgentRunner::new(&agent, &provider, messages_for, &dispatcher, "BASE");
+        let mine = json!({"role": "assistant", "content": "So far so good."});
+        let theirs = json!({"role": "user", "content": "[Bob] Go on."});
+
+        runner
+            .run(std::slice::from_ref(&mine), "turn", None)
+            .expect("a turn");
+        assert_eq!(
+            provider.call(0).messages[1..],
+            [
+                mine.clone(),
+                json!({"role": "user", "content": CONTINUE_PROMPT})
+            ]
+        );
+        runner
+            .run(&[mine, theirs.clone()], "turn", None)
+            .expect("a turn");
+        assert_eq!(provider.call(1).messages.last(), Some(&theirs));
+        runner.run(&[], "turn", None).expect("a turn");
+        assert_eq!(provider.call(2).messages.len(), 1, "nothing was said yet");
     }
 }

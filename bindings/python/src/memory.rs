@@ -21,6 +21,7 @@ use kerness::session::Memories;
 use pyo3::prelude::*;
 
 use crate::errors::{Catch, Raise};
+use crate::interrupt::Noticed;
 use crate::provider::bind_provider;
 use crate::types::path_to_py;
 
@@ -55,7 +56,7 @@ impl PyStore {
                 Some(scope) => store.call_method1(method, (scope,)),
                 None => store.call_method0(method),
             };
-            match called {
+            match called.noticed() {
                 Ok(value) if value.is_none() => None,
                 Ok(value) => match value.extract::<T>() {
                     Ok(value) => Some(value),

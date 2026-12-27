@@ -1,8 +1,16 @@
-//! The orchestrator-driven command loop.
+//! The loop: whose turn it is, and when the session is over.
 //!
-//! The loop asks the orchestrator who speaks next, routes the turn to that
-//! participant, checks for termination, and runs the closing turn. Routing
-//! lives here once, so the normal path and the retry path cannot drift apart.
+//! With an orchestrator seated the loop asks it who speaks next, routes the
+//! turn to that participant, checks for termination, and runs the closing turn.
+//! Routing lives here once, so the normal path and the retry path cannot drift
+//! apart.
+//!
+//! Without one the loop calls on the participants itself: the phases in order,
+//! and in each the agents it names, one after another or all at once. That is
+//! every pipeline, every panel and every agent working alone, and none of them
+//! should pay a model to be told what the harness file already says. What an
+//! orchestrator would decide is left to whoever closes a round: only its last
+//! word can end a phase early.
 //!
 //! Everything that bounds the loop comes from [`LoopSpec`], which is parsed
 //! from the gameplan's frontmatter. That is the point: a gameplan declaring
@@ -19,9 +27,14 @@ use regex::Regex;
 use serde_json::{Map, Value};
 
 use crate::error::{Error, Result};
-use crate::harness::{LoopSpec, ResultField, ResultType};
+use crate::harness::{LoopSpec, ResultField, ResultType, DEFAULT_MAX_ROUNDS};
+use crate::outcome;
 use crate::pyfmt;
-use crate::utils::{keyword_in_text, parse_orchestrator_call, parse_session_end};
+use crate::stream;
+use crate::utils::{
+    keyword_in_text, keyword_on_own_line, parse_orchestrator_call, parse_session_end,
+    without_keyword_lines,
+};
 
 /// Emitted when the orchestrator cannot produce a routable reply. The literal
 /// is a message to a human, not a protocol keyword — termination itself comes
@@ -89,11 +102,16 @@ pub trait LoopHost {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EndReason {
-    /// A terminator from `terminate_on` appeared in an orchestrator reply.
+    /// A terminator from `terminate_on` appeared in an orchestrator reply, or
+    /// was the last word of whoever closed a round without one.
     Keyword,
     /// The declared phase list ran out.
     PhasesComplete,
-    /// A phase-less harness ran its `max_rounds`.
+    /// A phase-less harness ran its rounds with nobody seated to end it sooner,
+    /// which is the whole of what it set out to do.
+    RoundsComplete,
+    /// A phase-less harness ran its `max_rounds` before its orchestrator ended
+    /// it.
     MaxRounds,
     /// The turn budget ran out.
     #[default]
@@ -109,6 +127,7 @@ impl EndReason {
         match self {
             EndReason::Keyword => "keyword",
             EndReason::PhasesComplete => "phases_complete",
+            EndReason::RoundsComplete => "rounds_complete",
             EndReason::MaxRounds => "max_rounds",
             EndReason::MaxTurns => "max_turns",
             EndReason::Forced => "forced",
@@ -139,22 +158,25 @@ struct Phase {
     instruction: String,
     rethink: bool,
     rounds: i64,
+    agents: Vec<String>,
+    parallel: Option<usize>,
+    advance_on: String,
 }
 
 /// Owns the round counter and the phase pointer.
 ///
-/// - A round completes when every participant has spoken since the last one
-///   closed. Repeated turns by one participant do not advance it.
-/// - A phase lasts `min(phase.rounds, max_rounds)` rounds; `max_rounds` caps
-///   each phase separately.
+/// - A round completes when everybody who works in the phase has spoken since
+///   the last one closed. Repeated turns by one participant do not advance it.
+/// - A phase lasts `min(phase.rounds, max_rounds)` rounds; a declared
+///   `max_rounds` caps each phase separately.
 /// - Without declared phases, one implicit phase of `max_rounds` rounds bounds
 ///   the whole session.
 /// - `advance_on` ends the current phase early. Exhausting the last phase
 ///   requests the closing turn; `terminate_on` and `max_turns` can end it sooner.
 struct PhaseTracker {
     participants: Vec<String>,
+    /// Rounds of the implicit phase, where none are declared.
     max_rounds: i64,
-    advance_on: String,
     phases: Vec<Phase>,
     index: usize,
     round_in_phase: i64,
@@ -168,7 +190,7 @@ impl PhaseTracker {
         // Parsed gameplans require at least one, but a caller passing
         // `max_rounds = 0` means "skip participant rounds and go straight to
         // the closing verdict".
-        let max_rounds = spec.max_rounds.max(0);
+        let ceiling = spec.max_rounds.map(|rounds| rounds.max(0));
         let phases = spec
             .phases
             .iter()
@@ -176,20 +198,33 @@ impl PhaseTracker {
                 name: p.name.clone(),
                 instruction: p.instruction.trim().to_string(),
                 rethink: p.rethink,
-                rounds: p.rounds.max(1).min(max_rounds),
+                rounds: p.rounds.max(1).min(ceiling.unwrap_or(i64::MAX)),
+                agents: if p.agents.is_empty() {
+                    participants.to_vec()
+                } else {
+                    p.agents.clone()
+                },
+                parallel: p.parallel,
+                advance_on: p
+                    .advance_on
+                    .as_deref()
+                    .unwrap_or(&spec.advance_on)
+                    .trim()
+                    .to_string(),
             })
             .collect();
-        PhaseTracker {
+        let mut tracker = PhaseTracker {
             participants: participants.to_vec(),
-            max_rounds,
-            advance_on: spec.advance_on.trim().to_string(),
+            max_rounds: ceiling.unwrap_or(DEFAULT_MAX_ROUNDS),
             phases,
             index: 0,
             round_in_phase: 0,
-            pending: participants.to_vec(),
+            pending: Vec::new(),
             rounds_run: 0,
-            exhausted: max_rounds == 0,
-        }
+            exhausted: ceiling == Some(0),
+        };
+        tracker.pending = tracker.members().to_vec();
+        tracker
     }
 
     /// Whether this harness declared phases.
@@ -208,6 +243,38 @@ impl PhaseTracker {
 
     fn phase_name(&self) -> &str {
         self.active().map(|p| p.name.as_str()).unwrap_or("")
+    }
+
+    /// Everybody a round of the active phase waits for, in speaking order.
+    fn members(&self) -> &[String] {
+        self.active().map_or(&self.participants, |p| &p.agents)
+    }
+
+    /// How many of them work at the same time, when they do.
+    fn parallel(&self) -> Option<usize> {
+        self.active().and_then(|p| p.parallel)
+    }
+
+    /// The keyword that ends the active phase early; empty when there is none.
+    fn advance_on(&self) -> &str {
+        self.active().map_or("", |p| p.advance_on.as_str())
+    }
+
+    /// How many rounds the active phase lasts at most.
+    fn limit(&self) -> i64 {
+        self.active().map_or(self.max_rounds, |p| p.rounds)
+    }
+
+    /// The round in progress, counted from one.
+    fn round(&self) -> i64 {
+        self.round_in_phase.saturating_add(1)
+    }
+
+    /// Whether the turn owed next closes the last round of the last phase.
+    fn on_last_turn(&self) -> bool {
+        self.pending.len() == 1
+            && self.round() >= self.limit()
+            && self.index + 1 >= self.phases.len()
     }
 
     /// The standing requirement for a turn taken right now.
@@ -236,7 +303,7 @@ impl PhaseTracker {
             return String::new();
         };
         let total = phase.rounds;
-        let current = self.round_in_phase.saturating_add(1).min(total);
+        let current = self.round().min(total);
         let owing = if self.pending.is_empty() {
             "nobody".to_string()
         } else {
@@ -253,10 +320,10 @@ impl PhaseTracker {
             ));
         }
         lines.push(format!("Yet to speak this round: {owing}."));
-        if !self.advance_on.is_empty() {
+        if !phase.advance_on.is_empty() {
             lines.push(format!(
                 "Write {} to move to the next phase before its rounds are up.",
-                self.advance_on
+                phase.advance_on
             ));
         }
         lines.join("\n")
@@ -283,10 +350,9 @@ impl PhaseTracker {
             return false;
         }
         self.rounds_run = self.rounds_run.saturating_add(1);
-        self.round_in_phase = self.round_in_phase.saturating_add(1);
-        self.pending = self.participants.clone();
-        let limit = self.active().map(|p| p.rounds).unwrap_or(self.max_rounds);
-        if self.round_in_phase >= limit {
+        self.round_in_phase = self.round();
+        self.pending = self.members().to_vec();
+        if self.round_in_phase >= self.limit() {
             self.next_phase();
         }
         true
@@ -325,12 +391,12 @@ impl PhaseTracker {
             self.index = int_at(state, "index", 0).clamp(0, last) as usize;
         }
         self.round_in_phase = int_at(state, "round_in_phase", 0);
-        // Participants who left the roster between runs owe nothing now.
+        // Whoever has no part in the phase any more owes it nothing.
         if let Some(Value::Array(pending)) = state.get("pending") {
             let kept = pending
                 .iter()
                 .filter_map(Value::as_str)
-                .filter(|name| self.participants.iter().any(|p| p == name))
+                .filter(|name| self.members().iter().any(|p| p == name))
                 .map(str::to_string)
                 .collect();
             self.pending = kept;
@@ -346,10 +412,7 @@ impl PhaseTracker {
     ///
     /// This is the read-back that closes `advance_on`'s dead round-trip.
     fn advance_requested(&mut self, reply: &str) -> bool {
-        if self.advance_on.is_empty() || !self.phased() {
-            return false;
-        }
-        if !keyword_in_text(reply, &self.advance_on) {
+        if !keyword_in_text(reply, self.advance_on()) {
             return false;
         }
         self.next_phase();
@@ -358,18 +421,14 @@ impl PhaseTracker {
 
     fn next_phase(&mut self) {
         self.round_in_phase = 0;
-        self.pending = self.participants.clone();
-        if self.phases.is_empty() {
-            // No phase list: the implicit single phase just ended, and there is
-            // no next one. This is where max_rounds stops a phase-less harness.
-            self.exhausted = true;
-            return;
-        }
-        self.index += 1;
-        if self.index >= self.phases.len() {
-            self.index = self.phases.len() - 1;
+        if self.index + 1 < self.phases.len() {
+            self.index += 1;
+        } else {
+            // Without a phase list the implicit single phase just ended, and
+            // this is where max_rounds stops a phase-less harness.
             self.exhausted = true;
         }
+        self.pending = self.members().to_vec();
     }
 }
 
@@ -432,6 +491,7 @@ enum LoopStage {
     Batch { assignments: Vec<AgentAssignment> },
     ClosingDraft,
     ClosingFinal { draft: String },
+    ClosingRepair { report: String, problem: String },
     Complete,
 }
 
@@ -447,6 +507,8 @@ struct SavedScheduler {
 /// Runs one session's worth of turns.
 pub struct OrchestratorLoop {
     spec: LoopSpec,
+    /// Who routes the turns. Empty when nobody does and the loop calls on the
+    /// participants itself.
     orchestrator: String,
     participants: Vec<String>,
     result_fields: Vec<ResultField>,
@@ -459,11 +521,23 @@ pub struct OrchestratorLoop {
     stage: LoopStage,
     pending: VecDeque<LoopAction>,
     raw_closing_result: Option<String>,
+    /// What was said last, by whom: one reply, or a whole round that worked at
+    /// the same time. Kept only where no orchestrator sums the session up,
+    /// because there it is what the session came to.
+    last_said: Vec<Said>,
+}
+
+/// One participant's reply.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Said {
+    agent: String,
+    text: String,
 }
 
 impl OrchestratorLoop {
-    /// A loop bound by *spec*, driven by *orchestrator_name*, routing to
-    /// *participant_names*.
+    /// A loop bound by *spec* over *participant_names*, routed by
+    /// *orchestrator_name* or, when that is empty, by the loop itself.
     ///
     /// The harness's own `max_turns` and `orchestrator_retries` apply until a
     /// caller overrides them, and the closing turn asks for prose until result
@@ -488,6 +562,7 @@ impl OrchestratorLoop {
             stage: LoopStage::Orchestrator { retry: 0 },
             pending: VecDeque::new(),
             raw_closing_result: None,
+            last_said: Vec::new(),
         }
     }
 
@@ -518,6 +593,26 @@ impl OrchestratorLoop {
         self
     }
 
+    /// Whether there is nothing left to do, to deliver or to report.
+    pub fn is_complete(&self) -> bool {
+        matches!(self.stage, LoopStage::Complete) && self.pending.is_empty()
+    }
+
+    /// Go round again from the first phase, for a session that is over and has
+    /// been given something more to work on. What was said is the conversation's
+    /// and stays there; turns, rounds and results are counted afresh.
+    pub fn restart(&mut self) {
+        let fields = std::mem::take(&mut self.result_fields);
+        *self = OrchestratorLoop::new(
+            self.spec.clone(),
+            self.orchestrator.clone(),
+            self.participants.clone(),
+        )
+        .with_result_fields(fields)
+        .with_max_turns(self.max_turns)
+        .with_retries(self.retries);
+    }
+
     /// Drive the same action machine used by caller-controlled sessions.
     /// This low-level adapter executes batch members sequentially through its
     /// host, then delivers their replies together. `SessionRun` supplies the
@@ -535,6 +630,9 @@ impl OrchestratorLoop {
             }
         }
         loop {
+            if stream::stopped() {
+                return Err(stream::given_up());
+            }
             let action = self.next_action()?;
             if !matches!(
                 action,
@@ -557,6 +655,10 @@ impl OrchestratorLoop {
                             host.orchestrator_turn(&purpose, instruction.as_deref())?
                         }
                         LoopTurnKind::Participant => host
+                            .participant_turn(&agent, instruction.as_deref().unwrap_or_default())?,
+                        // Nobody is seated to close the session, so whoever
+                        // spoke last reports for it.
+                        LoopTurnKind::Closing if self.orchestrator.is_empty() => host
                             .participant_turn(&agent, instruction.as_deref().unwrap_or_default())?,
                         LoopTurnKind::Closing => {
                             host.closing_turn(instruction.as_deref().unwrap_or_default())?
@@ -624,28 +726,44 @@ impl OrchestratorLoop {
             LoopStage::Participant { name, instruction } => LoopAction::Turn {
                 agent: name.clone(),
                 purpose: format!("turn from {name}"),
-                instruction: Some(instruction.clone()),
+                instruction: Some(instruction.clone()).filter(|text| !text.is_empty()),
                 kind: LoopTurnKind::Participant,
             },
             LoopStage::Batch { assignments } => LoopAction::Batch {
                 assignments: assignments.clone(),
             },
-            LoopStage::ClosingDraft => LoopAction::Turn {
-                agent: self.orchestrator.clone(),
-                purpose: "final summary".to_string(),
-                instruction: Some(closing_prompt(&self.result_fields)),
-                kind: LoopTurnKind::Closing,
-            },
-            LoopStage::ClosingFinal { draft } => LoopAction::Turn {
-                agent: self.orchestrator.clone(),
-                purpose: "final summary".to_string(),
-                instruction: Some(verdict_rethink_prompt(draft, &self.result_fields)),
-                kind: LoopTurnKind::Closing,
-            },
+            LoopStage::ClosingDraft if self.orchestrator.is_empty() => {
+                self.closing_turn(result_prompt(&self.result_fields))
+            }
+            LoopStage::ClosingDraft => self.closing_turn(closing_prompt(&self.result_fields)),
+            LoopStage::ClosingFinal { draft } => {
+                self.closing_turn(verdict_rethink_prompt(draft, &self.result_fields))
+            }
+            LoopStage::ClosingRepair { report, problem } => {
+                self.closing_turn(repair_prompt(report, problem, &self.result_fields))
+            }
             LoopStage::Complete => LoopAction::Complete {
                 state: self.state.clone(),
             },
         })
+    }
+
+    /// A turn that reports on the session instead of taking part in it.
+    fn closing_turn(&self, prompt: String) -> LoopAction {
+        LoopAction::Turn {
+            agent: self.reporter().to_string(),
+            purpose: "final summary".to_string(),
+            instruction: Some(prompt),
+            kind: LoopTurnKind::Closing,
+        }
+    }
+
+    /// Who reports: the orchestrator, or whoever spoke last without one.
+    fn reporter(&self) -> &str {
+        match self.last_said.last() {
+            Some(said) if self.orchestrator.is_empty() => &said.agent,
+            _ => &self.orchestrator,
+        }
     }
 
     /// Accept one completed agent turn. The matching phase progress and queued
@@ -656,27 +774,40 @@ impl OrchestratorLoop {
         }
         match self.stage.clone() {
             LoopStage::Orchestrator { retry } => self.accept_orchestrator(reply, retry),
-            LoopStage::Participant { name, .. } => {
-                self.state.turn_count = self.state.turn_count.saturating_add(1);
-                let round_complete = self.phases.record_turn(&name);
-                self.deliver(name, reply, "turn");
-                if round_complete && !self.phases.exhausted {
-                    self.queue_briefing();
-                }
-                self.after_participant();
-            }
-            LoopStage::ClosingDraft if self.spec.verdict_rethink => {
+            LoopStage::Participant { name, .. } => self.accept_participants(vec![Said {
+                agent: name,
+                text: reply,
+            }]),
+            // A second look is for the judge of a debate. Where nobody was
+            // seated to judge there is a report to file and no verdict in it.
+            LoopStage::ClosingDraft
+                if self.spec.verdict_rethink && !self.orchestrator.is_empty() =>
+            {
                 self.stage = LoopStage::ClosingFinal { draft: reply };
             }
             LoopStage::ClosingDraft | LoopStage::ClosingFinal { .. } => {
-                self.state.fields = parse_result_fields(&reply, &self.result_fields);
-                self.state.final_summary = strip_result_block(&reply);
-                self.raw_closing_result = Some(reply);
-                self.pending.push_back(LoopAction::Summary {
-                    text: self.state.final_summary.clone(),
-                    turn: self.state.turn_count,
-                });
-                self.stage = LoopStage::Complete;
+                let (_, report) = outcome::parse(&reply, &self.result_fields);
+                if report.valid {
+                    self.conclude(reply.clone(), &reply);
+                } else {
+                    self.stage = LoopStage::ClosingRepair {
+                        report: reply,
+                        problem: report.to_string(),
+                    };
+                }
+            }
+            LoopStage::ClosingRepair { report, .. } => {
+                // Asked for the block alone, so the words come from the report.
+                // Still no block is no reason to lose the one that had faults.
+                let (_, repaired) = outcome::parse(&reply, &self.result_fields);
+                let unread = matches!(
+                    repaired.issues.first(),
+                    Some(
+                        outcome::ResultIssue::MissingResult
+                            | outcome::ResultIssue::MalformedResult { .. }
+                    )
+                );
+                self.conclude(if unread { report.clone() } else { reply }, &report);
             }
             LoopStage::Batch { .. } | LoopStage::Complete => {
                 unreachable!("next_action refused a non-single-turn loop")
@@ -725,18 +856,132 @@ impl OrchestratorLoop {
             };
             next += offset + 1;
         }
-        let mut round_complete = false;
-        for (name, reply) in replies {
-            self.state.turn_count = self.state.turn_count.saturating_add(1);
-            round_complete |= self.phases.record_turn(&name);
-            self.deliver(name, reply, "turn");
-        }
-        if round_complete && !self.phases.exhausted {
-            self.queue_briefing();
-        }
-        self.after_participant();
+        self.accept_participants(
+            replies
+                .into_iter()
+                .map(|(agent, text)| Said { agent, text })
+                .collect(),
+        );
         self.record_progress();
         Ok(())
+    }
+
+    /// Record what participants said, in dispatch order, and settle what
+    /// follows from it.
+    fn accept_participants(&mut self, mut replies: Vec<Said>) {
+        let phase = self.phases.index;
+        let members = self.phases.members().to_vec();
+        // Everybody at the same time is one answer, also where an interruption
+        // had them give it in two goes.
+        let begun = self.phases.parallel().is_some() && self.phases.pending.len() < members.len();
+        let first_turn = self.state.turn_count.saturating_add(1);
+        let mut round_complete = false;
+        for said in &replies {
+            self.state.turn_count = self.state.turn_count.saturating_add(1);
+            round_complete |= self.phases.record_turn(&said.agent);
+        }
+        let mut ended = false;
+        if self.orchestrator.is_empty() && !replies.is_empty() {
+            let mut said = Vec::new();
+            if begun {
+                said = std::mem::take(&mut self.last_said);
+            }
+            said.extend(replies.iter().cloned());
+            said.sort_by_key(|said| members.iter().position(|name| *name == said.agent));
+            ended = round_complete && self.heed(&said, phase);
+            self.last_said = said;
+            if ended || self.out_of_turns() {
+                // The block is read from here on, and is not prose for anyone
+                // following along, unless it is all there is.
+                if let [said] = replies.as_mut_slice() {
+                    match outcome::take(&said.text, &self.result_fields) {
+                        Some((_, rest)) if !rest.is_empty() => said.text = rest,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        for (index, said) in replies.into_iter().enumerate() {
+            self.pending.push_back(LoopAction::Deliver {
+                sender: said.agent,
+                text: said.text,
+                turn: first_turn.saturating_add(index as i64),
+                msg_type: "turn".to_string(),
+            });
+        }
+        if ended {
+            self.closing();
+            return;
+        }
+        if round_complete && !self.phases.exhausted {
+            self.open_round(self.phases.index != phase);
+        }
+        self.after_participant();
+    }
+
+    /// Act on the last word of a round that no orchestrator is there to judge.
+    ///
+    /// Only whoever closes the round has heard all of it, so only that one's
+    /// word counts, and where everybody worked at the same time it takes all of
+    /// them. A keyword has to stand on a line of its own: these are answers, and
+    /// an answer may well mention the word.
+    ///
+    /// Returns whether the session is over.
+    fn heed(&mut self, replies: &[Said], phase: usize) -> bool {
+        let agreed = |keyword: &str| {
+            replies
+                .iter()
+                .all(|said| keyword_on_own_line(&said.text, keyword))
+        };
+        let ended = self.spec.terminate_on.iter().find(|word| agreed(word));
+        if let Some(keyword) = ended.cloned() {
+            self.end_on(&keyword);
+            return true;
+        }
+        // The rounds may have been up anyway, and then the word was about the
+        // phase that is over and not about the one that follows.
+        if self.phases.index == phase && !self.phases.exhausted && agreed(self.phases.advance_on())
+        {
+            self.phases.next_phase();
+        }
+        false
+    }
+
+    /// Record that *keyword* ended the session.
+    fn end_on(&mut self, keyword: &str) {
+        self.state.consensus_reached = self.spec.consensus_keyword() == Some(keyword);
+        self.state.end_reason = EndReason::Keyword;
+        self.pending.push_back(LoopAction::Note {
+            text: format!("Session ended: {keyword}"),
+        });
+    }
+
+    /// Whether the structure has run its course or the turns are spent.
+    fn out_of_turns(&self) -> bool {
+        self.phases.exhausted || self.state.turn_count >= self.max_turns
+    }
+
+    /// File the closing *reply*. The words come from *report*, which is the
+    /// reply itself unless its block had to be asked for again.
+    fn conclude(&mut self, reply: String, report: &str) {
+        self.state.fields = parse_result_fields(&reply, &self.result_fields);
+        if self.orchestrator.is_empty() {
+            // What the session came to was said in the turn before this one.
+            self.pending.push_back(LoopAction::Deliver {
+                sender: self.reporter().to_string(),
+                text: reply.clone(),
+                turn: self.state.turn_count,
+                msg_type: "result".to_string(),
+            });
+        } else {
+            self.state.final_summary = strip_result_block(report);
+            self.pending.push_back(LoopAction::Summary {
+                text: self.state.final_summary.clone(),
+                turn: self.state.turn_count,
+            });
+        }
+        self.raw_closing_result = Some(reply);
+        self.stage = LoopStage::Complete;
     }
 
     /// Consume a callback action before applying its effect and saving the
@@ -758,6 +1003,14 @@ impl OrchestratorLoop {
     /// The uncoerced final closing reply, for strict result validation.
     pub fn raw_closing_result(&self) -> Option<&str> {
         self.raw_closing_result.as_deref()
+    }
+
+    /// How many members of a batch may work at the same time: as many as the
+    /// active phase says, or as the harness allows a batch somebody put together.
+    pub fn concurrency(&self) -> usize {
+        self.phases
+            .parallel()
+            .unwrap_or(self.spec.max_concurrent_agents)
     }
 
     /// The same phase requirement used by scheduled participant turns.
@@ -876,6 +1129,13 @@ impl OrchestratorLoop {
                     assignment.agent
                 )));
             }
+            if !self.phases.members().contains(&assignment.agent) {
+                return Err(Error::session(format!(
+                    "Participant '{}' has no part in phase '{}'",
+                    assignment.agent,
+                    self.phases.phase_name()
+                )));
+            }
             if !self.phases.pending.contains(&assignment.agent) {
                 return Err(Error::session(format!(
                     "Participant '{}' already spoke this round",
@@ -904,6 +1164,12 @@ impl OrchestratorLoop {
         let mut state = Map::new();
         state.insert("turn_count".to_string(), Value::from(self.state.turn_count));
         state.insert("phases".to_string(), Value::Object(self.phases.snapshot()));
+        if !self.last_said.is_empty() {
+            state.insert(
+                "last_said".to_string(),
+                serde_json::to_value(&self.last_said).expect("two strings each"),
+            );
+        }
         if self.initialized {
             let scheduler = SavedScheduler {
                 stage: self.stage.clone(),
@@ -937,6 +1203,10 @@ impl OrchestratorLoop {
                 "Invalid loop scheduler snapshot: negative progress",
             ));
         }
+        if let Some(said) = self.resume.get("last_said") {
+            self.last_said = serde_json::from_value(said.clone())
+                .map_err(|err| Error::session(format!("Invalid loop scheduler snapshot: {err}")))?;
+        }
         if let Some(saved) = self.resume.get("scheduler") {
             let saved: SavedScheduler = serde_json::from_value(saved.clone())
                 .map_err(|err| Error::session(format!("Invalid loop scheduler snapshot: {err}")))?;
@@ -951,6 +1221,12 @@ impl OrchestratorLoop {
                         | LoopStage::Batch { .. }
                 ) && turn_count >= self.max_turns)
                 || matches!(saved.stage, LoopStage::Orchestrator { retry } if retry < 0 || retry > self.retries.max(0))
+                || (matches!(
+                    saved.stage,
+                    LoopStage::ClosingDraft
+                        | LoopStage::ClosingFinal { .. }
+                        | LoopStage::ClosingRepair { .. }
+                ) && self.reporter().is_empty())
                 || saved.pending.iter().any(|action| {
                     matches!(
                         action,
@@ -981,7 +1257,7 @@ impl OrchestratorLoop {
         } else {
             self.state.turn_count = turn_count;
             if automatic {
-                self.queue_briefing();
+                self.open_round(turn_count == 0);
                 self.after_participant();
             } else if self.structure_complete() || self.state.turn_count >= self.max_turns {
                 self.stage = LoopStage::Complete;
@@ -993,19 +1269,32 @@ impl OrchestratorLoop {
         Ok(())
     }
 
-    fn deliver(&mut self, sender: String, text: String, msg_type: &str) {
-        self.pending.push_back(LoopAction::Deliver {
-            sender,
-            text,
-            turn: self.state.turn_count,
-            msg_type: msg_type.to_string(),
-        });
-    }
-
-    fn queue_briefing(&mut self) {
-        let text = self.standing_briefing();
-        if !text.is_empty() {
-            self.pending.push_back(LoopAction::Directive { text });
+    /// Say where the session stands: at every boundary who still owes a turn, to
+    /// an orchestrator that has anybody to call on, and to whoever is watching
+    /// that another phase began.
+    ///
+    /// The latter only where phases call on their agents themselves. An
+    /// orchestrator that calls for every turn says as much in its own words.
+    fn open_round(&mut self, new_phase: bool) {
+        let phases = &self.phases;
+        if phases.exhausted || !phases.phased() {
+            return;
+        }
+        let unled = self.orchestrator.is_empty();
+        if new_phase && (unled || phases.phases.iter().any(|phase| phase.parallel.is_some())) {
+            self.pending.push_back(LoopAction::Note {
+                text: format!(
+                    "Phase {} of {}: {}",
+                    phases.index + 1,
+                    phases.phases.len(),
+                    phases.phase_name()
+                ),
+            });
+        }
+        if !unled && phases.parallel().is_none() {
+            self.pending.push_back(LoopAction::Directive {
+                text: phases.briefing(),
+            });
         }
     }
 
@@ -1022,12 +1311,56 @@ impl OrchestratorLoop {
         self.state.phase_reached = self.phases.phase_name().to_string();
     }
 
+    /// Go on to the closing turn, where one is needed.
+    ///
+    /// Without an orchestrator nobody is paid to sum up what was just said. The
+    /// last word is what the session came to, and it is asked for the declared
+    /// result only when it did not already carry it.
     fn closing(&mut self) {
-        self.stage = if self.orchestrator.is_empty() {
-            LoopStage::Complete
-        } else {
-            LoopStage::ClosingDraft
+        if !self.orchestrator.is_empty() {
+            self.stage = LoopStage::ClosingDraft;
+            return;
+        }
+        self.stage = LoopStage::Complete;
+        self.state.final_summary = self.last_words();
+        let Some(said) = self.last_said.last() else {
+            return;
         };
+        if self.result_fields.is_empty() {
+            return;
+        }
+        let taken = outcome::take(&said.text, &self.result_fields);
+        match taken.filter(|_| self.last_said.len() == 1) {
+            Some((fields, _)) => {
+                self.state.fields = fields;
+                self.raw_closing_result = Some(said.text.clone());
+            }
+            None => self.stage = LoopStage::ClosingDraft,
+        }
+    }
+
+    /// What was said last, without what was only meant for the loop.
+    fn last_words(&self) -> String {
+        let mut keywords = self.spec.terminate_on.clone();
+        keywords.extend(
+            self.phases
+                .phases
+                .iter()
+                .map(|phase| phase.advance_on.clone()),
+        );
+        let words = |said: &Said| {
+            let text = outcome::take(&said.text, &self.result_fields)
+                .map_or_else(|| said.text.clone(), |(_, rest)| rest);
+            without_keyword_lines(&text, &keywords)
+        };
+        match self.last_said.as_slice() {
+            [said] => words(said),
+            round => round
+                .iter()
+                .map(|said| format!("## {}\n\n{}", said.agent, words(said)))
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+        }
     }
 
     fn structure_complete(&mut self) -> bool {
@@ -1036,6 +1369,8 @@ impl OrchestratorLoop {
         }
         self.state.end_reason = if self.phases.phased() {
             EndReason::PhasesComplete
+        } else if self.orchestrator.is_empty() {
+            EndReason::RoundsComplete
         } else {
             EndReason::MaxRounds
         };
@@ -1046,8 +1381,98 @@ impl OrchestratorLoop {
         if self.structure_complete() || self.state.turn_count >= self.max_turns {
             self.closing();
         } else {
-            self.stage = LoopStage::Orchestrator { retry: 0 };
+            self.stage = self.next_stage();
         }
+    }
+
+    /// Whose turn it is now that everything said has been taken in.
+    ///
+    /// The loop calls on a phase that works at the same time itself even where
+    /// an orchestrator is seated: there is nothing to route when everybody goes,
+    /// and calling on them one by one is what would let the second hear the first.
+    fn next_stage(&self) -> LoopStage {
+        if self.phases.parallel().is_some() {
+            let left = self.max_turns.saturating_sub(self.state.turn_count);
+            let instruction = self.orders();
+            return LoopStage::Batch {
+                assignments: self
+                    .phases
+                    .pending
+                    .iter()
+                    .take(usize::try_from(left).unwrap_or(usize::MAX))
+                    .map(|agent| AgentAssignment {
+                        agent: agent.clone(),
+                        instruction: instruction.clone(),
+                    })
+                    .collect(),
+            };
+        }
+        if !self.orchestrator.is_empty() {
+            return LoopStage::Orchestrator { retry: 0 };
+        }
+        match self.phases.next_owed() {
+            Some(name) => LoopStage::Participant {
+                name: name.to_string(),
+                instruction: self.orders(),
+            },
+            None => LoopStage::Complete,
+        }
+    }
+
+    /// What a participant is told when it is the loop that calls on it.
+    ///
+    /// The phase, where the run stands, what its last word decides, and what it
+    /// has to leave behind. One agent doing one job is told nothing: there is
+    /// nothing here it does not know from the topic.
+    fn orders(&self) -> String {
+        let phases = &self.phases;
+        let mut parts = vec![phases.instruction()];
+        let (round, limit) = (phases.round(), phases.limit());
+        if limit > 1 {
+            parts.push(format!("This is round {round} of {limit}."));
+        }
+        let together = phases.parallel().is_some();
+        let (keyword, what) = if phases.phased() {
+            (phases.advance_on(), "the phase")
+        } else {
+            let keyword = self.spec.terminate_on.first();
+            (keyword.map_or("", String::as_str), "the session")
+        };
+        // Without an orchestrator the last word of a round decides. Saying so
+        // to anyone else would have it announce what is not its to announce.
+        if self.orchestrator.is_empty()
+            && round < limit
+            && !keyword.is_empty()
+            && (together || phases.pending.len() == 1)
+        {
+            let alone = phases.members().len() == 1;
+            parts.push(format!(
+                "{}If nothing is left to do, write {keyword} on a line of its own at the end of \
+                 your reply{} {what} is over. Otherwise another round follows.",
+                if together || alone {
+                    ""
+                } else {
+                    "You close it. "
+                },
+                if together && !alone {
+                    ". When all of you do,"
+                } else {
+                    ", and"
+                },
+            ));
+        }
+        if self.orchestrator.is_empty() && !together && !self.result_fields.is_empty() {
+            let spent = self.state.turn_count.saturating_add(1) >= self.max_turns;
+            if spent || phases.on_last_turn() {
+                parts.push(format!(
+                    "This is the last turn of the session. End your reply with a fenced JSON \
+                     block with exactly these fields:\n\n{}",
+                    result_shape(&self.result_fields)
+                ));
+            }
+        }
+        parts.retain(|part| !part.is_empty());
+        parts.join("\n\n")
     }
 
     fn accept_orchestrator(&mut self, reply: String, retry: i64) {
@@ -1060,13 +1485,14 @@ impl OrchestratorLoop {
             .then(|| parse_session_end(&reply, &self.spec.terminate_on))
             .flatten();
         let advanced = batch.is_none() && ended.is_none() && self.phases.advance_requested(&reply);
-        self.deliver(self.orchestrator.clone(), reply.clone(), "orchestrator");
+        self.pending.push_back(LoopAction::Deliver {
+            sender: self.orchestrator.clone(),
+            text: reply.clone(),
+            turn: self.state.turn_count,
+            msg_type: "orchestrator".to_string(),
+        });
         if let Some(keyword) = ended {
-            self.state.consensus_reached = self.spec.consensus_keyword() == Some(keyword.as_str());
-            self.state.end_reason = EndReason::Keyword;
-            self.pending.push_back(LoopAction::Note {
-                text: format!("Session ended: {keyword}"),
-            });
+            self.end_on(&keyword);
             self.closing();
             return;
         }
@@ -1075,10 +1501,16 @@ impl OrchestratorLoop {
             return;
         }
         if advanced {
-            self.queue_briefing();
+            self.open_round(true);
         }
         if self.state.turn_count >= self.max_turns {
             self.closing();
+            return;
+        }
+        if self.phases.parallel().is_some() {
+            // The orchestrator has just moved on to a phase that runs itself.
+            // Whoever else it called on gets its turn there with the others.
+            self.stage = self.next_stage();
             return;
         }
         if let Some(batch) = batch {
@@ -1194,14 +1626,27 @@ fn parse_batch(reply: &str) -> Option<Result<Vec<AgentAssignment>>> {
 
 /// Build the closing instruction, including the declared result shape.
 ///
+/// What a session comes to is what it was run for, so how it is written up is
+/// the harness author's to say, and the summary asked for here stands in where
+/// nothing was said.
+///
 /// *fields* is the gameplan's `result:` declaration; empty asks for prose.
 pub fn closing_prompt(fields: &[ResultField]) -> String {
-    let prose = "The session has ended. Provide a final, neutral summary of the discussion and \
-                 any conclusions reached, in 3-5 sentences.";
+    let prose = "The session has ended. Close it the way your instructions say. Where they say \
+                 nothing about that, give a final, neutral summary of the discussion and any \
+                 conclusions reached, in 3-5 sentences.";
     if fields.is_empty() {
         return prose.to_string();
     }
 
+    format!(
+        "{prose}\n\nThen append a fenced JSON block with exactly these fields:\n\n{}",
+        result_shape(fields)
+    )
+}
+
+/// The declared fields as the block a model is asked to fill in.
+fn result_shape(fields: &[ResultField]) -> String {
     let lines = fields
         .iter()
         .map(|f| {
@@ -1213,9 +1658,28 @@ pub fn closing_prompt(fields: &[ResultField]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n");
+    format!("```json\n{{\n{lines}\n}}\n```")
+}
+
+/// Ask whoever spoke last for the result a session without an orchestrator owes.
+fn result_prompt(fields: &[ResultField]) -> String {
     format!(
-        "{prose}\n\nThen, after the summary, append a fenced JSON block with exactly these \
-         fields:\n\n```json\n{{\n{lines}\n}}\n```"
+        "The work is finished. Report its result as a fenced JSON block with exactly these \
+         fields, and write nothing else:\n\n{}",
+        result_shape(fields)
+    )
+}
+
+/// Hand a report back whose block does not say what the harness declared.
+///
+/// Once: a slip in the format should not cost the caller a finished session,
+/// and a model that cannot put it right when told what is wrong will not on the
+/// third attempt either.
+fn repair_prompt(report: &str, problem: &str, fields: &[ResultField]) -> String {
+    format!(
+        "Your report:\n\n{report}\n\nIts result does not fit what was asked for: {problem}. \
+         Reply with the corrected block alone:\n\n{}",
+        result_shape(fields)
     )
 }
 
@@ -1223,25 +1687,26 @@ pub fn closing_prompt(fields: &[ResultField]) -> String {
 ///
 /// The draft is embedded rather than referred to, because the judge's own reply
 /// is not necessarily still in its context window by the time this is asked,
-/// and "revise your summary" against a summary it cannot see produces a fresh
-/// one written from the same single reading.
+/// and "revise your draft" against a draft it cannot see produces a fresh one
+/// written from the same single reading.
 pub fn verdict_rethink_prompt(draft: &str, fields: &[ResultField]) -> String {
     let mut ask = String::from(
         "That was a draft. Before it is recorded, check it against the transcript you have just \
          moderated:\n\
          - Does it represent every participant's final position, or only the loudest?\n\
-         - Did anyone change their mind? A summary that misses a reversal misses the session.\n\
+         - Did anyone change their mind? An account that misses a reversal misses the \
+         session.\n\
          - Is anything asserted that nobody actually said?\n\n\
-         Now write the final version. Reply with the summary alone — not your critique of the \
-         draft, and not both versions. If the draft was already right, say so by repeating it.",
+         Now write the final version. Reply with that alone — not your critique of the draft, \
+         and not both versions. If the draft was already right, say so by repeating it.",
     );
     if !fields.is_empty() {
         ask.push_str(
-            " Re-check the JSON block against your revised summary and include it, in the same \
-             format, below the summary.",
+            " Re-check the JSON block against the final version and include it, in the same \
+             format, below the text.",
         );
     }
-    format!("Your draft summary:\n\n{draft}\n\n{ask}")
+    format!("Your draft:\n\n{draft}\n\n{ask}")
 }
 
 /// Read the declared result fields out of a closing reply.
@@ -1531,6 +1996,7 @@ mod tests {
             instruction: "State your own view.".to_string(),
             rounds: 1,
             rethink: false,
+            ..PhaseSpec::default()
         }
     }
 
@@ -1540,6 +2006,7 @@ mod tests {
             instruction: "Pick a side.".to_string(),
             rounds: 2,
             rethink: false,
+            ..PhaseSpec::default()
         }
     }
 
@@ -1549,6 +2016,7 @@ mod tests {
             instruction: "Revisit your opening.".to_string(),
             rounds: 1,
             rethink: true,
+            ..PhaseSpec::default()
         }
     }
 
@@ -1557,7 +2025,7 @@ mod tests {
         LoopSpec {
             phases,
             max_turns: 200,
-            max_rounds: 10,
+            max_rounds: Some(10),
             ..LoopSpec::default()
         }
     }
@@ -2112,6 +2580,439 @@ mod tests {
         assert!(host.summary.is_none());
     }
 
+    // ---- The loop calls on the participants itself --------------------------
+
+    /// What each participant answers, in the order it is asked. Past the end of
+    /// its lines it has nothing to add.
+    struct Cast {
+        lines: std::collections::HashMap<String, VecDeque<String>>,
+        /// `(name, instruction)` for every turn taken.
+        asked: Vec<(String, String)>,
+        delivered: Vec<(String, String, i64, String)>,
+        notes: Vec<String>,
+        position: Map<String, Value>,
+    }
+
+    impl Cast {
+        fn new(lines: &[(&str, &[&str])]) -> Self {
+            Cast {
+                lines: lines
+                    .iter()
+                    .map(|(name, said)| {
+                        let said = said.iter().map(|text| text.to_string()).collect();
+                        (name.to_string(), said)
+                    })
+                    .collect(),
+                asked: Vec::new(),
+                delivered: Vec::new(),
+                notes: Vec::new(),
+                position: Map::new(),
+            }
+        }
+
+        fn order(&self) -> Vec<&str> {
+            self.asked.iter().map(|(name, _)| name.as_str()).collect()
+        }
+
+        fn told(&self, turn: usize) -> &str {
+            &self.asked[turn].1
+        }
+    }
+
+    impl LoopHost for Cast {
+        fn orchestrator_turn(&mut self, purpose: &str, _: Option<&str>) -> Result<String> {
+            panic!("nobody is seated to take the {purpose}")
+        }
+
+        fn participant_turn(&mut self, name: &str, instruction: &str) -> Result<String> {
+            self.asked.push((name.to_string(), instruction.to_string()));
+            let said = self.lines.get_mut(name).and_then(VecDeque::pop_front);
+            Ok(said.unwrap_or_else(|| "Nothing to add.".to_string()))
+        }
+
+        fn deliver(&mut self, sender: &str, text: &str, turn: i64, kind: &str) -> Result<()> {
+            self.delivered
+                .push((sender.into(), text.into(), turn, kind.into()));
+            Ok(())
+        }
+
+        fn note(&mut self, message: &str) -> Result<()> {
+            self.notes.push(message.to_string());
+            Ok(())
+        }
+
+        fn directive(&mut self, text: &str) -> Result<()> {
+            panic!("a briefing nobody is there to act on: {text}")
+        }
+
+        fn closing_turn(&mut self, prompt: &str) -> Result<String> {
+            panic!("nobody is seated to close: {prompt}")
+        }
+
+        fn record_summary(&mut self, text: &str, _: i64) -> Result<()> {
+            panic!("a summary nobody was asked for: {text}")
+        }
+
+        fn record_position(&mut self, snapshot: Map<String, Value>) {
+            self.position = snapshot;
+        }
+    }
+
+    fn unled(spec: LoopSpec, names: &[&str]) -> OrchestratorLoop {
+        OrchestratorLoop::new(
+            spec,
+            "",
+            names.iter().map(|name| name.to_string()).collect(),
+        )
+    }
+
+    fn phase(name: &str, agents: &[&str]) -> PhaseSpec {
+        PhaseSpec {
+            name: name.to_string(),
+            instruction: format!("Do the {name}."),
+            agents: agents.iter().map(|agent| agent.to_string()).collect(),
+            ..PhaseSpec::default()
+        }
+    }
+
+    #[test]
+    fn without_an_orchestrator_the_phases_call_on_their_agents_in_order() {
+        let spec = LoopSpec {
+            phases: vec![
+                phase("plan", &["Planner"]),
+                phase("make", &["Maker"]),
+                phase("look", &[]),
+            ],
+            ..LoopSpec::default()
+        };
+        let mut host = Cast::new(&[("Checker", &["All of it works."])]);
+        let state = unled(spec, &["Planner", "Maker", "Checker"])
+            .run(&mut host)
+            .unwrap();
+
+        assert_eq!(
+            host.order(),
+            ["Planner", "Maker", "Planner", "Maker", "Checker"]
+        );
+        assert_eq!(host.told(0), "[Phase: plan] Do the plan.");
+        assert_eq!(host.told(1), "[Phase: make] Do the make.");
+        assert_eq!(
+            host.notes,
+            [
+                "Phase 1 of 3: plan",
+                "Phase 2 of 3: make",
+                "Phase 3 of 3: look"
+            ]
+        );
+        // Nobody is paid to repeat it: the last word is what it came to.
+        assert_eq!(state.final_summary, "All of it works.");
+        assert_eq!(state.end_reason, EndReason::PhasesComplete);
+        assert_eq!((state.turn_count, state.rounds_run), (5, 3));
+        let turns: Vec<i64> = host.delivered.iter().map(|said| said.2).collect();
+        assert_eq!(turns, [1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn one_agent_with_one_job_is_told_nothing_it_does_not_know() {
+        let once = LoopSpec {
+            max_rounds: Some(1),
+            ..LoopSpec::default()
+        };
+        let mut host = Cast::new(&[("Solo", &["Done: 42."])]);
+        let state = unled(once, &["Solo"]).run(&mut host).unwrap();
+
+        assert_eq!(host.asked, [("Solo".to_string(), String::new())]);
+        assert_eq!(state.final_summary, "Done: 42.");
+        assert_eq!(state.end_reason, EndReason::RoundsComplete);
+        assert!(host.notes.is_empty(), "{:?}", host.notes);
+    }
+
+    #[test]
+    fn only_the_last_word_of_a_round_ends_a_phase() {
+        let mut build = phase("build", &["Maker", "Checker"]);
+        build.rounds = 5;
+        build.advance_on = Some("APPROVED".to_string());
+        let spec = LoopSpec {
+            phases: vec![build, phase("report", &["Maker"])],
+            ..LoopSpec::default()
+        };
+        let mut host = Cast::new(&[
+            // Its own work, which it does not get to approve.
+            ("Maker", &["Wrote it.\nAPPROVED", "Fixed it.", "Shipped."]),
+            (
+                "Checker",
+                &[
+                    "I cannot say APPROVED while the tests fail.",
+                    "It holds.\n\n**APPROVED**",
+                ],
+            ),
+        ]);
+        let state = unled(spec, &["Maker", "Checker"]).run(&mut host).unwrap();
+
+        assert_eq!(
+            host.order(),
+            ["Maker", "Checker", "Maker", "Checker", "Maker"]
+        );
+        assert!(host.told(1).contains("This is round 1 of 5."));
+        assert!(host
+            .told(1)
+            .contains("You close it. If nothing is left to do, write APPROVED"));
+        assert!(!host.told(0).contains("APPROVED"), "{}", host.told(0));
+        assert!(host.told(4).starts_with("[Phase: report]"));
+        assert_eq!(state.final_summary, "Shipped.");
+        assert_eq!(state.rounds_run, 3);
+
+        // With the last round up anyway, the word does not end the next phase.
+        let spec = LoopSpec {
+            phases: vec![
+                phase("build", &["Maker", "Checker"]),
+                phase("report", &["Maker"]),
+            ],
+            advance_on: "APPROVED".to_string(),
+            ..LoopSpec::default()
+        };
+        let mut host = Cast::new(&[("Checker", &["It holds.\nAPPROVED"])]);
+        unled(spec, &["Maker", "Checker"]).run(&mut host).unwrap();
+        assert_eq!(host.order(), ["Maker", "Checker", "Maker"]);
+    }
+
+    #[test]
+    fn an_agent_left_to_itself_goes_on_until_it_says_it_is_done() {
+        let spec = LoopSpec {
+            max_rounds: Some(4),
+            terminate_on: vec!["DONE".to_string()],
+            ..LoopSpec::default()
+        };
+        let mut host = Cast::new(&[("Solo", &["Half of it.", "All of it.\nDONE", "Never said."])]);
+        let state = unled(spec.clone(), &["Solo"]).run(&mut host).unwrap();
+        assert_eq!(host.asked.len(), 2);
+        assert!(host.told(0).contains("write DONE on a line of its own"));
+        assert_eq!(state.end_reason, EndReason::Keyword);
+        // The word was for the loop, not for whoever reads the answer.
+        assert_eq!(state.final_summary, "All of it.");
+        assert_eq!(host.delivered[1].1, "All of it.\nDONE");
+
+        let mut endless = Cast::new(&[]);
+        let state = unled(spec, &["Solo"]).run(&mut endless).unwrap();
+        assert_eq!(endless.asked.len(), 4);
+        assert_eq!(state.end_reason, EndReason::RoundsComplete);
+        // There is no other round to announce, so the last one offers no way out.
+        assert_eq!(endless.told(3), "This is round 4 of 4.");
+    }
+
+    #[test]
+    fn a_round_that_works_at_the_same_time_ends_early_only_when_all_agree() {
+        let mut look = phase("look", &[]);
+        look.rounds = 3;
+        look.parallel = Some(crate::harness::ALL_AT_ONCE);
+        look.advance_on = Some("CLEAN".to_string());
+        let spec = LoopSpec {
+            phases: vec![look],
+            ..LoopSpec::default()
+        };
+        let mut host = Cast::new(&[
+            ("Ann", &["CLEAN", "Nothing.\nCLEAN"]),
+            ("Ben", &["One bug.", "Gone.\nCLEAN"]),
+        ]);
+        let mut driver = unled(spec, &["Ann", "Ben"]);
+        let LoopAction::Note { .. } = driver.next_action().unwrap() else {
+            panic!("the phase is announced first");
+        };
+        driver.acknowledge().unwrap();
+        let LoopAction::Batch { assignments } = driver.next_action().unwrap() else {
+            panic!("both are asked at once");
+        };
+        assert_eq!(assignments.len(), 2);
+        assert!(assignments[1]
+            .instruction
+            .contains("When all of you do, the phase is over."));
+
+        let state = driver.run(&mut host).unwrap();
+        assert_eq!(state.rounds_run, 2);
+        // Both answers are what the session came to, each under its name.
+        assert_eq!(state.final_summary, "## Ann\n\nNothing.\n\n## Ben\n\nGone.");
+    }
+
+    #[test]
+    fn a_group_larger_than_the_turns_left_is_cut_to_them() {
+        let mut look = phase("look", &[]);
+        look.parallel = Some(2);
+        let spec = LoopSpec {
+            phases: vec![look],
+            max_turns: 2,
+            ..LoopSpec::default()
+        };
+        let mut host = Cast::new(&[]);
+        let mut driver = unled(spec, &["Ann", "Ben", "Cid"]);
+        let state = driver.run(&mut host).unwrap();
+        assert_eq!(host.order(), ["Ann", "Ben"]);
+        assert_eq!(driver.concurrency(), 2);
+        assert_eq!(state.end_reason, EndReason::MaxTurns);
+    }
+
+    #[test]
+    fn the_last_speaker_reports_the_result_and_is_asked_again_only_for_a_reason() {
+        let spec = LoopSpec {
+            phases: vec![phase("make", &["Maker"]), phase("check", &["Checker"])],
+            ..LoopSpec::default()
+        };
+        let verdict = vec![field("ok", "bool")];
+        let fitting = "It holds.\n\n```json\n{\"ok\": true}\n```";
+        let run = |said: &[&str]| {
+            let mut host = Cast::new(&[("Checker", said)]);
+            let mut driver =
+                unled(spec.clone(), &["Maker", "Checker"]).with_result_fields(verdict.clone());
+            let state = driver.run(&mut host).unwrap();
+            (host, state, driver.raw_closing_result().map(str::to_string))
+        };
+
+        // It was told in time, so the answer carries it and nothing more is asked.
+        let (host, state, raw) = run(&[fitting]);
+        assert_eq!(host.order(), ["Maker", "Checker"]);
+        assert!(!host.told(0).contains("json"));
+        assert!(host
+            .told(1)
+            .contains("This is the last turn of the session."));
+        assert!(host.told(1).contains("\"ok\": <bool>"));
+        assert_eq!(Value::Object(state.fields), json!({"ok": true}));
+        assert_eq!(state.final_summary, "It holds.");
+        assert_eq!(host.delivered[1].1, "It holds.");
+        assert_eq!(raw.as_deref(), Some(fitting));
+
+        // Nothing but the block is still something to say.
+        let block = "```json\n{\"ok\": true}\n```";
+        let (host, state, _) = run(&[block]);
+        assert_eq!(host.delivered[1].1, block);
+        assert_eq!(state.fields["ok"], json!(true));
+
+        // It forgot, and is asked for the block alone.
+        let (host, state, _) = run(&["It holds.", block]);
+        assert_eq!(host.order(), ["Maker", "Checker", "Checker"]);
+        assert!(host.told(2).starts_with("The work is finished."));
+        assert_eq!(state.fields["ok"], json!(true));
+        assert_eq!(state.final_summary, "It holds.");
+        assert_eq!(state.turn_count, 2, "reporting is not a turn of the work");
+        assert_eq!(host.delivered[2].3, "result");
+
+        // It got the type wrong, and is told what is wrong with it. Once.
+        let wrong = "```json\n{\"ok\": \"maybe\"}\n```";
+        let (host, state, raw) = run(&["It holds.", wrong, "No idea."]);
+        assert_eq!(host.asked.len(), 4);
+        assert!(host.told(3).contains("'ok' must be of type bool"));
+        assert_eq!(state.fields["ok"], json!(false));
+        assert_eq!(raw.as_deref(), Some(wrong), "the block it had is kept");
+    }
+
+    #[test]
+    fn a_run_nobody_directs_resumes_where_it_was_and_keeps_what_it_came_to() {
+        let spec = LoopSpec {
+            phases: vec![phase("make", &["Maker"]), phase("check", &["Checker"])],
+            ..LoopSpec::default()
+        };
+        let mut host = Cast::new(&[("Maker", &["Made."]), ("Checker", &["Checked."])]);
+        let mut driver = unled(spec.clone(), &["Maker", "Checker"]);
+        while !matches!(driver.next_action().unwrap(), LoopAction::Turn { .. }) {
+            driver.acknowledge().unwrap();
+        }
+        driver.submit_reply("Made.".to_string()).unwrap();
+        let state = unled(spec.clone(), &["Maker", "Checker"])
+            .with_resume_state(driver.snapshot())
+            .run(&mut host)
+            .unwrap();
+        assert_eq!(host.order(), ["Checker"], "the maker has had its turn");
+        assert_eq!(state.final_summary, "Checked.");
+
+        // The blocking API drops the finished scheduler and starts from the
+        // position, which has to know the outcome without asking for it again.
+        let mut finished = host.position.clone();
+        finished.remove("scheduler");
+        let mut again = Cast::new(&[]);
+        let state = unled(spec, &["Maker", "Checker"])
+            .with_resume_state(finished)
+            .run(&mut again)
+            .unwrap();
+        assert!(again.asked.is_empty(), "{:?}", again.asked);
+        assert_eq!(state.final_summary, "Checked.");
+    }
+
+    #[test]
+    fn an_orchestrator_is_not_asked_to_route_what_everybody_does_at_once() {
+        let blind = PhaseSpec {
+            parallel: Some(crate::harness::ALL_AT_ONCE),
+            ..think()
+        };
+        let mut host =
+            StubHost::new(&["@Alice, go.", "@Bob, go.", "@Alice.", "@Bob."]).closing("Summary.");
+        let state = run(&mut host, phased(vec![blind.clone(), argue()]));
+        assert_eq!(
+            host.senders(),
+            ["Alice", "Bob", "Mod", "Alice", "Mod", "Bob", "Mod", "Alice", "Mod", "Bob"]
+        );
+        assert!(host.briefed[0].contains("Active phase: argue"));
+        assert_eq!(state.end_reason, EndReason::PhasesComplete);
+        // Whoever is watching is told about either kind, and of nothing where
+        // the orchestrator says it all.
+        assert_eq!(host.notes, ["Phase 1 of 2: think", "Phase 2 of 2: argue"]);
+        let mut routed = StubHost::new(&["@Alice, go.", "@Bob, go."]).closing("Summary.");
+        run(&mut routed, phased(vec![think()]));
+        assert!(routed.notes.is_empty(), "{:?}", routed.notes);
+
+        // Moving on into such a phase starts it, whoever else was called on.
+        let mut host = StubHost::new(&["NEXT_PHASE and @Bob, go.", "END_SESSION"]);
+        run(&mut host, phased(vec![argue(), blind, rethink()]));
+        assert_eq!(host.senders(), ["Mod", "Alice", "Bob", "Mod"]);
+    }
+
+    #[test]
+    fn a_phase_waits_only_for_the_agents_it_names() {
+        let mut only = argue();
+        only.agents = vec!["Bob".to_string()];
+        only.rounds = 1;
+        only.advance_on = Some("SETTLED".to_string());
+        let mut driver = driver(phased(vec![only.clone(), rethink()]));
+        assert!(driver
+            .host_briefing()
+            .contains("Yet to speak this round: Bob."));
+        assert!(driver.host_briefing().contains("Write SETTLED to move"));
+        let alice = AgentAssignment {
+            agent: "Alice".to_string(),
+            instruction: String::new(),
+        };
+        let refused = driver.validate_host_batch(std::slice::from_ref(&alice));
+        assert!(refused
+            .unwrap_err()
+            .to_string()
+            .contains("'Alice' has no part in phase 'argue'"));
+
+        // The default word means nothing in a phase that chose its own.
+        let mut host = StubHost::new(&["NEXT_PHASE", "@Bob, go.", "END_SESSION"]);
+        run(&mut host, phased(vec![only, rethink()]));
+        assert_eq!(host.directives.len(), 3, "{:?}", host.directives);
+        assert!(host.directives[1].contains("didn't contain an @Name"));
+    }
+
+    #[test]
+    fn a_phase_keeps_the_rounds_it_asked_for_unless_a_ceiling_was_declared() {
+        let mut long = phase("build", &[]);
+        long.rounds = 5;
+        let spec = LoopSpec {
+            phases: vec![long],
+            ..LoopSpec::default()
+        };
+        let rounds = |spec: LoopSpec| {
+            let mut host = Cast::new(&[]);
+            unled(spec, &["Solo"]).run(&mut host).unwrap().rounds_run
+        };
+        assert_eq!(rounds(spec.clone()), 5);
+        assert_eq!(
+            rounds(LoopSpec {
+                max_rounds: Some(2),
+                ..spec
+            }),
+            2
+        );
+    }
+
     // ---- Phases reach participants ----------------------------------------
 
     #[test]
@@ -2377,12 +3278,13 @@ mod tests {
             instruction: "Argue.".to_string(),
             rounds: 99,
             rethink: false,
+            ..PhaseSpec::default()
         };
         let mut host = StubHost::new(&routing(40)).closing("Summary.");
         let state = run(
             &mut host,
             LoopSpec {
-                max_rounds: 2,
+                max_rounds: Some(2),
                 ..phased(vec![greedy])
             },
         );
@@ -2396,7 +3298,7 @@ mod tests {
         let state = run(
             &mut host,
             LoopSpec {
-                max_rounds: 3,
+                max_rounds: Some(3),
                 ..phased(vec![think(), argue(), rethink()])
             },
         );
@@ -2412,7 +3314,7 @@ mod tests {
             &mut host,
             LoopSpec {
                 max_turns: 200,
-                max_rounds: 3,
+                max_rounds: Some(3),
                 ..LoopSpec::default()
             },
         );
@@ -2429,7 +3331,7 @@ mod tests {
             &mut host,
             LoopSpec {
                 max_turns: 3,
-                max_rounds: 99,
+                max_rounds: Some(99),
                 ..LoopSpec::default()
             },
         );

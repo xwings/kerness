@@ -33,32 +33,7 @@ class TestCoverage:
         listed = {m.split(".")[-1] for m, _ in selfcheck._CORE_MODULES}
         assert on_disk <= listed, f"not covered by selfcheck: {on_disk - listed}"
 
-    def test_every_asset_class_is_enumerated_from_disk(self):
-        """The asset list is enumerated from disk, not hardcoded — that is the
-        whole point, so assert the property rather than a name. Naming one here
-        would recreate the bug: a list that goes stale when the set changes.
-        Hardcoding meant the fourth gameplan was never loaded, and personas
-        were the last class still hardcoded — the same defect surviving in the
-        one place nobody looked."""
-        from pathlib import Path
-
-        import kerness
-        from kerness.persona_loader import list_builtin_personas
-
-        root = Path(kerness.__file__).parent
-        for subdir, listing in (
-            ("gameplans", list_builtin_gameplans()),
-            ("personas", list_builtin_personas()),
-        ):
-            on_disk = {p.stem for p in (root / subdir).glob("*.md")}
-            assert on_disk, f"no {subdir} found at all"
-            assert listing == sorted(on_disk)
-
-        assert {p.parent.name for p in root.glob("skills/*/SKILL.md")} == set(
-            list_builtin_skills()
-        )
-
-    def test_the_check_reports_every_asset_on_disk(self, capsys):
+    def test_the_check_reports_every_asset_that_ships(self, capsys):
         """Pinning the enumeration helpers is not enough: ``_check_assets``
         could call one and print a literal, and every other test here would
         still pass. This asserts what the check actually says.

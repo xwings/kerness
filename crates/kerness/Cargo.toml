@@ -1,14 +1,28 @@
 [package]
 name = "kerness"
-description = "Rust runtime for declarative multi-agent harnesses"
+description = "Agent harnesses as Markdown files: a command that runs them, and the library behind it"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+readme = "../../README.md"
+keywords = ["agents", "llm", "harness", "multi-agent", "mcp"]
+categories = ["command-line-utilities", "development-tools"]
+# They read pages and examples of the repository, which a package does not have.
+exclude = ["tests/"]
+
+[[bin]]
+name = "kerness"
+path = "src/main.rs"
+# Its documentation would take the place of the library's, which has its name.
+doc = false
 
 [dependencies]
+base64.workspace = true
 fancy-regex.workspace = true
+globset.workspace = true
+ignore.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true

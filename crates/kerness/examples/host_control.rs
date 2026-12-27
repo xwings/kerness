@@ -1,5 +1,6 @@
-//! Choose one participant, inspect events, and finish with a validated result.
-//! No orchestrator, API key, network, or framework background thread is needed.
+//! A run that your program leads: it says who speaks next, watches what happens,
+//! and closes with a result of its own, which is held against the harness. This
+//! one is scripted, and needs no key and no network.
 //!
 //! ```sh
 //! cargo run -p kerness --example host_control
@@ -8,40 +9,39 @@
 mod support;
 
 use std::sync::Arc;
-use std::time::Duration;
 
-use kerness::access::AccessPolicy;
 use kerness::usage::RunBudget;
 use kerness::{
-    Agent, Error, RunEvent, RunInput, RunMode, RunOptions, RunReason, Session, SessionConfig,
-    StepOutcome, WaitReason,
+    Error, RunEvent, RunInput, RunMode, RunOptions, RunReason, Session, SessionConfig, StepOutcome,
+    WaitReason,
 };
 use serde_json::json;
 
-use support::{Scripted, Workspace};
+use support::Scripted;
 
-const GAMEPLAN: &str = "---\nname: host-control\nagents:\n  orchestrator: false\n  \
-    participants: {min: 1, max: 1}\nloop:\n  max_turns: 4\n  max_rounds: 2\n  \
-    terminate_on: [DONE]\nresult:\n  summary: {type: str}\n---\n\nAnswer the host's request.\n";
+const HARNESS: &str = "\
+---
+name: host-control
+team:
+  advisor: Recommend one thing, and say why.
+result:
+  summary: {type: str}
+---
+
+Answer the host's request.
+";
 
 fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let workspace = Workspace::new("host-control")?;
-    let gameplan = workspace.write("gameplan.md", GAMEPLAN)?;
     let provider = Scripted::new(&["Write-through keeps the invalidation rules simple."]);
-    let mut session = Session::new(SessionConfig {
-        gameplan: gameplan.display().to_string(),
+    let session = Session::new(SessionConfig {
+        gameplan: HARNESS.into(),
         topic: "Which cache policy should we use?".into(),
         provider: Some(provider.clone()),
         model: Some("offline-model".into()),
-        memory: workspace.path().join("memory.md").display().to_string(),
-        access_policy: Some(AccessPolicy {
-            workspace: Some(workspace.path().display().to_string()),
-            ..AccessPolicy::new()
-        }),
-        turn_delay: Duration::ZERO,
+        // No file of notes to read or to write.
+        memory: String::new(),
         ..SessionConfig::default()
     })?;
-    session.add_agent(Agent::new("Advisor"))?;
 
     // start consumes configuration. The host owns this handle until completion.
     let mut run = session.start(RunOptions {
@@ -66,7 +66,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             } if !asked => {
                 asked = true;
                 run.step(RunInput::SelectAgent {
-                    agent: "Advisor".into(),
+                    agent: "advisor".into(),
                     instruction: "Recommend one cache policy.".into(),
                 })?;
             }

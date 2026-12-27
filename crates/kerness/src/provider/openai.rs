@@ -5,8 +5,7 @@ use serde_json::{json, Map, Value};
 use super::{
     attach_reasoning_effort, attach_tool_schemas, bearer_headers, chat_completions_payload,
     post_chat_completions, Provider, ProviderBase, ProviderResponse, ReasoningEffort,
-    DEFAULT_BACKOFF_SEC, DEFAULT_REQUEST_TIMEOUT_SEC, DEFAULT_RETRIES, DEFAULT_TEMPERATURE,
-    DEFAULT_TOP_P,
+    DEFAULT_BACKOFF_SEC, DEFAULT_REQUEST_TIMEOUT_SEC, DEFAULT_RETRIES,
 };
 use crate::error::{Error, Result};
 use crate::jsonschema::ensure_strict;
@@ -32,8 +31,9 @@ pub struct OpenAiConfig {
     /// conversation. Unset leaves the session's own `max_context_tokens` as the
     /// only bound, which is what a caller who has not looked it up should get.
     pub context_window: Option<usize>,
-    pub temperature: f64,
-    pub top_p: f64,
+    /// Sent only when set, as is *top_p*. Reasoning models refuse both.
+    pub temperature: Option<f64>,
+    pub top_p: Option<f64>,
     pub max_tokens: Option<i64>,
     /// JSON Schema the reply must satisfy, or `None` for a free-text turn.
     ///
@@ -56,8 +56,8 @@ impl Default for OpenAiConfig {
             backoff_sec: DEFAULT_BACKOFF_SEC,
             interval_sec: None,
             context_window: None,
-            temperature: DEFAULT_TEMPERATURE,
-            top_p: DEFAULT_TOP_P,
+            temperature: None,
+            top_p: None,
             max_tokens: None,
             output_schema: None,
             strict_json_schema: true,
@@ -72,8 +72,8 @@ pub struct OpenAiProvider {
     api_key: String,
     base_url: String,
     timeout_sec: u64,
-    temperature: f64,
-    top_p: f64,
+    temperature: Option<f64>,
+    top_p: Option<f64>,
     max_tokens: Option<i64>,
     /// Built once at construction: the schema never changes between turns, so
     /// rewriting and re-wrapping it per request would be work for nothing.
@@ -135,12 +135,22 @@ impl Provider for OpenAiProvider {
         tools: Option<&[ToolSpec]>,
         effort: ReasoningEffort,
     ) -> Result<ProviderResponse> {
+        // A harness file says who serves its model, and a host may hand the file
+        // this provider for it. Another server that speaks this protocol may
+        // well have a model called `openai/...`, so there the name stands.
+        let model = match model.strip_prefix("openai/") {
+            Some(name) if self.base_url == OPENAI_BASE_URL => name,
+            _ => model,
+        };
+        // OpenAI renamed the limit when its models began to reason, and those
+        // models refuse the old name. Everyone who copied the protocol before
+        // then still uses it, so only this backend writes the new one.
         let mut payload = chat_completions_payload(
             model,
             messages,
             self.temperature,
             self.top_p,
-            self.max_tokens,
+            ("max_completion_tokens", self.max_tokens),
         );
         if let Some(response_format) = &self.response_format {
             payload.insert("response_format".to_string(), response_format.clone());
@@ -149,6 +159,7 @@ impl Provider for OpenAiProvider {
         attach_tool_schemas(&mut payload, self.effective_dialect(), tools);
 
         let mut answer = post_chat_completions(
+            &self.base,
             &self.base_url,
             payload,
             &bearer_headers(&self.api_key),

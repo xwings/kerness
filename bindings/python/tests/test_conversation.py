@@ -4,22 +4,26 @@ from kerness.conversation import Conversation, Message, Turn, render_turn
 
 
 class TestRendering:
-    def test_agents_are_prefixed_and_directives_are_not(self):
-        """The rendered shape is frozen — the session suite asserts against it.
-        A directive is the harness talking, so a speaker prefix on it would
-        read as one more participant in the room."""
-        assert render_turn(
-            Turn(role="assistant", speaker="Alice", content="hello")
-        ) == {"role": "assistant", "content": "[Alice] hello"}
+    def test_each_agent_is_shown_its_own_words_as_its_own_and_no_others(self):
+        """To a model the assistant role means "you said this". Another agent's
+        turn in that role is a position it finds itself having taken. A
+        directive is the harness talking, so a speaker prefix on it would read
+        as one more participant in the room."""
+        turn = Turn(role="assistant", speaker="Alice", content="hello")
+        assert render_turn(turn) == {"role": "user", "content": "[Alice] hello"}
+        assert render_turn(turn, viewer="Alice") == turn.render("Alice") == {
+            "role": "assistant",
+            "content": "hello",
+        }
 
         convo = Conversation()
         convo.directive("topic")
         convo.say("Mod", "@Alice, go.", 1, "orchestrator")
         convo.say("Alice", "My view.", 2, "turn")
-        assert convo.render() == [
+        assert convo.render("Alice") == [
             {"role": "user", "content": "topic"},
-            {"role": "assistant", "content": "[Mod] @Alice, go."},
-            {"role": "assistant", "content": "[Alice] My view."},
+            {"role": "user", "content": "[Mod] @Alice, go."},
+            {"role": "assistant", "content": "My view."},
         ]
 
     def test_both_accessors_hand_back_a_fresh_list(self):

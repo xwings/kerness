@@ -4,9 +4,8 @@ use serde_json::{Map, Value};
 
 use super::{
     attach_reasoning_effort, attach_tool_schemas, bearer_headers, chat_completions_payload,
-    post_chat_completions, Provider, ProviderBase, ProviderResponse, ReasoningEffort,
-    DEFAULT_BACKOFF_SEC, DEFAULT_REQUEST_TIMEOUT_SEC, DEFAULT_RETRIES, DEFAULT_TEMPERATURE,
-    DEFAULT_TOP_P,
+    post_chat_completions, with_extra_headers, Provider, ProviderBase, ProviderResponse,
+    ReasoningEffort, DEFAULT_BACKOFF_SEC, DEFAULT_REQUEST_TIMEOUT_SEC, DEFAULT_RETRIES,
 };
 use crate::error::Result;
 use crate::http::Headers;
@@ -15,6 +14,8 @@ use crate::toolschema::ToolDialect;
 
 /// Everything [`CustomProvider`] is built from.
 pub struct CustomConfig {
+    /// What to call the backend in a log line and a usage report.
+    pub name: String,
     /// Base URL of the API, with or without a trailing slash.
     pub url: String,
     pub api_key: String,
@@ -32,8 +33,9 @@ pub struct CustomConfig {
     /// conversation. Unset leaves the session's own `max_context_tokens` as the
     /// only bound, which is what a caller who has not looked it up should get.
     pub context_window: Option<usize>,
-    pub temperature: f64,
-    pub top_p: f64,
+    /// Sent only when set, as is *top_p*. Reasoning models refuse both.
+    pub temperature: Option<f64>,
+    pub top_p: Option<f64>,
     /// Outranks `model_config["maxTokens"]` when set.
     pub max_tokens: Option<i64>,
     /// Merged into every request's headers.
@@ -45,6 +47,7 @@ pub struct CustomConfig {
 impl Default for CustomConfig {
     fn default() -> Self {
         CustomConfig {
+            name: "CustomProvider".to_string(),
             url: String::new(),
             api_key: String::new(),
             model_config: Map::new(),
@@ -53,8 +56,8 @@ impl Default for CustomConfig {
             backoff_sec: DEFAULT_BACKOFF_SEC,
             interval_sec: None,
             context_window: None,
-            temperature: DEFAULT_TEMPERATURE,
-            top_p: DEFAULT_TOP_P,
+            temperature: None,
+            top_p: None,
             max_tokens: None,
             extra_headers: Vec::new(),
             extra_body: Map::new(),
@@ -70,12 +73,13 @@ impl Default for CustomConfig {
 /// [`Provider::note_native_tools_rejected`].
 pub struct CustomProvider {
     base: ProviderBase,
+    name: String,
     base_url: String,
     api_key: String,
     model_config: Map<String, Value>,
     timeout_sec: u64,
-    temperature: f64,
-    top_p: f64,
+    temperature: Option<f64>,
+    top_p: Option<f64>,
     max_tokens: Option<i64>,
     extra_headers: Headers,
     extra_body: Map<String, Value>,
@@ -92,6 +96,7 @@ impl CustomProvider {
         CustomProvider {
             base: ProviderBase::new(config.retries, config.backoff_sec, config.interval_sec)
                 .with_context_window(config.context_window),
+            name: config.name,
             base_url: config.url.trim_end_matches('/').to_string(),
             api_key: config.api_key,
             model_config: config.model_config,
@@ -112,7 +117,7 @@ impl CustomProvider {
 
 impl Provider for CustomProvider {
     fn name(&self) -> &str {
-        "CustomProvider"
+        &self.name
     }
 
     fn base(&self) -> &ProviderBase {
@@ -130,20 +135,14 @@ impl Provider for CustomProvider {
         tools: Option<&[ToolSpec]>,
         effort: ReasoningEffort,
     ) -> Result<ProviderResponse> {
-        let mut headers = bearer_headers(&self.api_key);
-        for (name, value) in &self.extra_headers {
-            match headers.iter_mut().find(|(existing, _)| existing == name) {
-                Some(slot) => slot.1 = value.clone(),
-                None => headers.push((name.clone(), value.clone())),
-            }
-        }
+        let headers = with_extra_headers(bearer_headers(&self.api_key), &self.extra_headers);
 
         let mut payload = chat_completions_payload(
             model,
             messages,
             self.temperature,
             self.top_p,
-            self.max_tokens,
+            ("max_tokens", self.max_tokens),
         );
         // Before the extra body, unlike the tool schemas: a vendor that spells
         // the level its own way needs to be able to overwrite this key.
@@ -155,6 +154,13 @@ impl Provider for CustomProvider {
         // framework needs the model to see.
         attach_tool_schemas(&mut payload, self.effective_dialect(), tools);
 
-        post_chat_completions(&self.base_url, payload, &headers, self.timeout_sec, model)
+        post_chat_completions(
+            &self.base,
+            &self.base_url,
+            payload,
+            &headers,
+            self.timeout_sec,
+            model,
+        )
     }
 }

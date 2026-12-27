@@ -30,7 +30,7 @@ class TestSuccess:
         )
 
         listing = spec(name="ls", handler=lambda args: ["a", "b"])
-        assert dispatcher(listing).execute(ToolCall("ls", {})).content == "a, b"
+        assert dispatcher(listing).execute(ToolCall("ls", {})).content == '["a", "b"]'
 
         counter = spec(name="count", handler=lambda args: 42)
         assert dispatcher(counter).execute(ToolCall("count", {})).content == "42"

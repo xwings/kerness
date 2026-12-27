@@ -1,8 +1,15 @@
 ---
 name: discussion
-description: >-
-  Open exploratory discussion. Participants share perspectives, build on each
-  other, then revisit their own opening view.
+description: Three people explore a topic together, and a moderator keeps track.
+team:
+  practitioner: >-
+    Speak from doing it: what works, what gets in the way, and what it costs.
+  skeptic: >-
+    Look at what is taken for granted, and at who or what is left out.
+  explorer: >-
+    Bring in how others solve the same thing, and options nobody has named.
+  moderator:
+    role: orchestrator
 agents:
   orchestrator:
     required: true
@@ -10,36 +17,30 @@ agents:
     min: 2
     max: 8
 loop:
-  max_turns: 50
-  max_rounds: 5
   terminate_on: [END_SESSION]
   advance_on: NEXT_PHASE
   phases:
     - name: think
-      rounds: 1
+      parallel: true
       instruction: >-
-        Share your perspective on the topic. Present your thoughts openly and
-        consider multiple angles. There is no need to take a firm side. You
-        have not seen the others yet — say what you actually think.
+        Share your perspective on the topic. Consider more than one angle; there
+        is no need to take a side.
     - name: explore
-      rounds: 3
+      rounds: 2
       instruction: >-
-        Review what other participants have said. Build on interesting points,
-        offer new perspectives, and explore areas of agreement or nuance. You
-        do not need to argue for or against — focus on deepening the
-        conversation.
+        Take up something another participant said and lead it further: what
+        follows from it, where it stops being true, what it reminds you of. Do
+        not repeat what has been said.
     - name: rethink
-      rounds: 1
+      parallel: true
       rethink: true
       instruction: >-
-        Return to the perspective you opened with. What in this discussion
-        changed it, sharpened it, or left it untouched? Name the specific
-        point that did the work. "Nothing changed my view" is a valid answer
-        only if you can say what you considered and why it did not land.
+        Return to the perspective you opened with. Name the specific point that
+        changed it, sharpened it, or left it untouched.
 result:
   summary:
     type: str
-    description: The comprehensive summary of the discussion.
+    description: What the discussion came to, in two or three sentences.
   open_questions:
     type: list
     description: Questions the discussion surfaced but did not settle.
@@ -47,28 +48,16 @@ result:
 
 # Discussion
 
-You are running an open discussion. The goal is depth, not agreement — you are
-not steering toward a verdict.
+You moderate an open discussion. The goal is depth, not agreement: you are not
+steering toward a verdict.
 
-## Phases
+Everybody opens and closes for themselves. In between you decide who speaks.
+Call on whoever has the most to add to what was just said, and tell them what to
+take up: a tension between two views, a claim without an example, a question
+nobody has answered.
 
-Run the phases in the order declared above, giving each participant the active
-phase's instruction when you call on them.
+Tensions are worth more than agreements. Name them instead of smoothing them
+over. Write NEXT_PHASE once the exploring stops turning up anything new.
 
-The `think` phase exists so that the first thing said is not the thing
-everyone anchors to. The `rethink` phase exists because a discussion where
-nobody's view moves is a set of parallel monologues. Both are cheap to skip
-and expensive to have skipped.
-
-## Between phases
-
-Summarize the key themes and perspectives that emerged in the round. Highlight
-areas of agreement, interesting tensions, and open questions. Tensions are
-worth more than agreements here — name them explicitly rather than smoothing
-them over.
-
-## Ending
-
-Include `END_SESSION` when the discussion has stopped producing new ground.
-Close with a comprehensive summary: the main perspectives shared, the key
-insights that emerged, and what remains open.
+Close with the main perspectives, the insights that came out of putting them
+next to each other, and what remains open.

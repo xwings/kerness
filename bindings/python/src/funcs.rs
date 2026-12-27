@@ -23,6 +23,7 @@ use kerness::session;
 use kerness::sessionfile::{self, SessionSnapshot};
 use kerness::skill::loader as skill_loader;
 use kerness::skill::runtime as skill_runtime;
+use kerness::stream::{self, Delta};
 use kerness::tooling;
 use kerness::toolkit;
 use kerness::toolschema;
@@ -35,11 +36,43 @@ use crate::convert::{
     chat_message_to_py, chat_to_py, map_from_py, map_to_py, value_from_py, value_to_py,
 };
 use crate::errors::Raise;
+use crate::interrupt::{through, Noticed};
 use crate::types::{
     dialect_from_py, PyGameplanConfig, PyHarnessSpec, PyPermitted, PyPersonaConfig,
     PyProviderResponse, PyResultField, PyRoleConfig, PySkillConfig, PyToolCall, PyToolResult,
     PyToolSpec, PyTurn,
 };
+
+// --------------------------------------------------------------------- stream
+
+/// Show *text* to whoever watches the reply being written.
+#[pyfunction]
+#[pyo3(signature = (text, *, reasoning=false))]
+pub fn stream_emit(text: String, reasoning: bool) {
+    stream::emit(if reasoning {
+        Delta::Reasoning(text)
+    } else {
+        Delta::Text(text)
+    });
+}
+
+/// Take back what this reply has shown so far, because it is asked for again.
+#[pyfunction]
+pub fn stream_discard() {
+    stream::discard();
+}
+
+/// Whether anybody watches the reply being written.
+#[pyfunction]
+pub fn stream_listening() -> bool {
+    stream::listening()
+}
+
+/// Whether whoever asked for this reply has given up on it.
+#[pyfunction]
+pub fn stream_stopped() -> bool {
+    stream::stopped()
+}
 
 // ---------------------------------------------------------------------- utils
 
@@ -87,14 +120,14 @@ pub fn retry(
     // The sleeps happen in Rust, so the GIL is dropped for them: a caller
     // retrying a slow network call has other threads to run meanwhile.
     let callable = fn_.clone().unbind();
-    py.allow_threads(|| {
+    through(py, || {
         utils::retry(
-            || Python::with_gil(|py| callable.bind(py).call0().map(Bound::unbind)),
+            || Python::with_gil(|py| callable.bind(py).call0().map(Bound::unbind)).noticed(),
             retries,
             backoff_sec,
             interval_sec,
         )
-    })
+    })?
 }
 
 // -------------------------------------------------------------------- tooling
@@ -416,9 +449,10 @@ pub fn resolve(tools: Vec<PyToolSpec>, allowed: Option<Vec<String>>) -> Vec<PyTo
 
 /// Load a skill by builtin name or path.
 #[pyfunction]
-pub fn load_skill(name_or_path: &str) -> PyResult<PySkillConfig> {
+#[pyo3(signature = (name_or_path, *, search=None))]
+pub fn load_skill(name_or_path: &str, search: Option<Vec<PathBuf>>) -> PyResult<PySkillConfig> {
     Ok(PySkillConfig {
-        inner: skill_loader::load_skill(name_or_path).raise()?,
+        inner: skill_loader::load_skill_from(name_or_path, &search.unwrap_or_default()).raise()?,
     })
 }
 
@@ -470,12 +504,7 @@ pub fn apply_gate(
 /// `ProviderHTTPError.is_context_overflow` is the surface a caller uses.
 #[pyfunction]
 pub fn is_context_overflow(status_code: u16, body: String) -> bool {
-    kerness::Error::ProviderHttp {
-        status_code,
-        url: String::new(),
-        body,
-    }
-    .is_context_overflow()
+    kerness::Error::http(status_code, "", body).is_context_overflow()
 }
 
 // ------------------------------------------------------------------ prompting
@@ -662,10 +691,15 @@ pub fn load_snapshot(path: PathBuf) -> PyResult<Option<PySessionSnapshot>> {
         .map(|inner| PySessionSnapshot { inner }))
 }
 
-/// The chat message a single turn renders to.
+/// The chat message *viewer* is shown for a single turn.
 #[pyfunction]
-pub fn render_turn<'py>(py: Python<'py>, turn: PyRef<'_, PyTurn>) -> PyResult<Bound<'py, PyDict>> {
-    chat_message_to_py(py, &turn.inner.render())
+#[pyo3(signature = (turn, viewer=""))]
+pub fn render_turn<'py>(
+    py: Python<'py>,
+    turn: PyRef<'_, PyTurn>,
+    viewer: &str,
+) -> PyResult<Bound<'py, PyDict>> {
+    chat_message_to_py(py, &turn.inner.render(viewer))
 }
 
 /// Register every function in this module on `_core`.
@@ -695,8 +729,6 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     module.add("DEFAULT_RETRIES", provider::DEFAULT_RETRIES)?;
     module.add("DEFAULT_BACKOFF_SEC", provider::DEFAULT_BACKOFF_SEC)?;
-    module.add("DEFAULT_TEMPERATURE", provider::DEFAULT_TEMPERATURE)?;
-    module.add("DEFAULT_TOP_P", provider::DEFAULT_TOP_P)?;
     module.add(
         "DEFAULT_CLAUDE_MAX_TOKENS",
         provider::DEFAULT_CLAUDE_MAX_TOKENS,
@@ -747,6 +779,10 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
         };
     }
     add!(
+        stream_emit,
+        stream_discard,
+        stream_listening,
+        stream_stopped,
         parse_memory_markers,
         keyword_in_text,
         parse_orchestrator_call,

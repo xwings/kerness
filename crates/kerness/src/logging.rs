@@ -52,10 +52,14 @@ pub fn set_logger(logger: Arc<dyn Logger>) {
     *slot().write().expect("logger lock poisoned") = logger;
 }
 
+/// Where diagnostics go now, for whoever takes over and has to give it back.
+pub fn logger() -> Arc<dyn Logger> {
+    Arc::clone(&*slot().read().expect("logger lock poisoned"))
+}
+
 /// Record one diagnostic.
 pub fn log(level: Level, message: &str) {
-    let logger = Arc::clone(&*slot().read().expect("logger lock poisoned"));
-    logger.log(level, message);
+    logger().log(level, message);
 }
 
 /// Record a [`Level::Debug`] diagnostic.

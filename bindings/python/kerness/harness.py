@@ -2,6 +2,7 @@
 
 from kerness._core import (
     RESERVED_TOOL_NAMES,
+    AccessSpec,
     AgentsSpec,
     HarnessSpec,
     LoopSpec,
@@ -16,6 +17,7 @@ from kerness._core import (
 
 __all__ = [
     "RESERVED_TOOL_NAMES",
+    "AccessSpec",
     "AgentsSpec",
     "HarnessSpec",
     "LoopSpec",

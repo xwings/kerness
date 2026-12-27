@@ -174,11 +174,12 @@ impl SkillActivation {
         if bundles.is_empty() {
             return String::new();
         }
-        let Some(grant) = self.grant_paths.as_ref().filter(|_| skill.builtin) else {
+        let opens = skill.builtin || skill.trusted;
+        let Some(grant) = self.grant_paths.as_ref().filter(|_| opens) else {
             let names: Vec<String> = bundles.iter().map(|path| directory_name(path)).collect();
             return format!(
                 "\n\n[Skill:{}] This skill bundles {}, but access was not \
-                 granted. Reading those files will require approval.",
+                 granted. They can only be read if they are in your workspace.",
                 skill.name,
                 names.join(", ")
             );

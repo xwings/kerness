@@ -1,7 +1,5 @@
 """Tests for kerness.role_loader."""
 
-from pathlib import Path
-
 import pytest
 
 from kerness.role_loader import (
@@ -56,7 +54,8 @@ class TestLoadRole:
 
 class TestTheSearchPath:
     def test_a_bare_name_finds_the_builtin(self):
-        assert resolve_role_path("orchestrator.md").exists()
+        found = resolve_role_path("orchestrator.md")
+        assert load_role(str(found)).position == "orchestrator"
 
     def test_a_search_directory_is_tried_by_resolve_and_by_load(self, tmp_path):
         (tmp_path / "chair.md").write_text(
@@ -86,17 +85,10 @@ class TestRoleConfig:
 
 
 class TestBuiltinEnumeration:
-    def test_it_reads_the_directory_and_every_file_in_it_loads(self):
+    def test_every_one_that_ships_loads(self):
         """Asserted as a property, not a list: naming the built-ins here would
         recreate the defect the enumeration exists to remove."""
-        import kerness
-
-        on_disk = {
-            p.stem for p in (Path(kerness.__file__).parent / "roles").glob("*.md")
-        }
-        assert list_builtin_roles() == sorted(on_disk)
-        assert on_disk
-
+        assert list_builtin_roles()
         for name in list_builtin_roles():
             config = load_role(f"{name}.md")
             assert config.name

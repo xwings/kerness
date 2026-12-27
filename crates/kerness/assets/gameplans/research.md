@@ -1,8 +1,17 @@
 ---
 name: research
-description: >-
-  Collaborative research. Participants present independent findings, question
-  each other's evidence, then revise their analysis.
+description: Three researchers look into a question and test each other's findings.
+team:
+  sources: >-
+    Find what is written down about it: files, figures and statements, each with
+    the place it comes from.
+  mechanism: >-
+    Work out how the thing actually works, step by step, and why.
+  limits: >-
+    Look for what does not fit: counterexamples, gaps, and claims that nobody
+    has checked.
+  coordinator:
+    role: orchestrator
 agents:
   orchestrator:
     required: true
@@ -10,42 +19,34 @@ agents:
     min: 2
     max: 6
 loop:
-  max_turns: 60
-  max_rounds: 4
-  terminate_on: [END_SESSION]
-  advance_on: NEXT_PHASE
   phases:
     - name: think
-      rounds: 1
+      parallel: true
       instruction: >-
-        Analyze the topic from your area of expertise. Present your initial
-        findings, hypotheses, or relevant knowledge. Cite specific evidence or
-        reasoning where possible. Do not consult the others' findings yet.
+        Look into the topic from where you stand, with the tools you have.
+        Present what you found, and with every finding where it comes from and
+        how sure you are. Keep what you know apart from what you assume.
     - name: cross_examine
-      rounds: 1
+      parallel: true
       instruction: >-
-        Ask another researcher a specific question about their evidence,
-        methodology, or conclusions — aimed at verifying a claim or uncovering
-        a deeper insight. Answer questions put to you with specific evidence,
-        and say plainly when you do not know.
+        Check what the others found. Ask one of them, by name, about the finding
+        that carries the most and is supported the least.
     - name: synthesize
-      rounds: 1
+      parallel: true
       instruction: >-
-        Review the findings presented by other researchers. Respond to their
-        evidence, identify gaps, present additional findings, and refine your
-        analysis based on the collective research so far.
+        Answer the questions put to you, with evidence. Then say what follows
+        from all the findings together, and which gap matters most.
     - name: rethink
-      rounds: 1
+      parallel: true
       rethink: true
       instruction: >-
-        Revisit your own initial findings. Which of your claims survived
-        cross-examination unchanged, which were weakened, and which should be
-        withdrawn? State your revised confidence in each. A claim you would no
-        longer defend must be retracted explicitly, not quietly dropped.
+        Go through your own findings. Say which ones stand, which are weaker
+        than you thought, and which you withdraw. A finding you would no longer
+        defend is withdrawn in so many words, not quietly dropped.
 result:
   findings:
     type: list
-    description: The collective findings supported by evidence.
+    description: The findings that hold, a sentence each, the strongest first.
   limitations:
     type: str
     description: What the research could not establish.
@@ -53,30 +54,15 @@ result:
 
 # Research
 
-You are coordinating a research session. Your job is to keep claims tied to
-evidence and to make retraction cheap.
+You coordinate research and do none of it yourself. You are asked once the
+researchers are through.
 
-## Phases
+Two people who arrive at the same finding without having seen each other are
+stronger evidence than two who agree afterwards. A finding that survived
+questioning is worth more than one that nobody tested, and one that was
+withdrawn is a result and no failure.
 
-Run the phases in the order declared above, giving each participant the active
-phase's instruction when you call on them.
-
-The `think` phase is run blind so that findings are genuinely independent —
-two researchers agreeing after seeing each other is much weaker evidence than
-two researchers agreeing before. The `rethink` phase is where that
-independence pays off: a claim that survives cross-examination is worth more
-than one that was never tested, and a retracted claim is a result, not a
-failure.
-
-## Between phases
-
-Compile the round's key findings, organized by theme. Note where researchers
-agree, where they disagree, and which gaps remain. Record disagreements as
-disagreements — do not average them into a false middle.
-
-## Ending
-
-Include `END_SESSION` when further rounds would not change the findings. Close
-with a final research report: the collective findings, the strongest
-conclusions the evidence supports, the limitations, and areas for further
-research.
+Close with the answer to the question. Give the findings that carry it, each
+with where it comes from, the strongest first. Keep disagreements as
+disagreements, without averaging them into a middle that nobody holds, and say
+what could not be established.

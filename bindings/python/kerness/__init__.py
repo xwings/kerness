@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
-from pathlib import Path as _Path
-
 from kerness import _core, _enums, exceptions
 
-# The extension module needs three things it cannot declare itself: the
-# exception classes, the dialect enum, and where the bundled gameplans, roles,
-# personas, and skills were installed. This is the only place that knows.
-_core.bootstrap(exceptions, _enums.ToolDialect, str(_Path(__file__).resolve().parent))
+# The extension module needs two things it cannot declare itself: the exception
+# classes and the dialect enum.
+_core.bootstrap(exceptions, _enums.ToolDialect)
 
 __version__ = _core.__version__
 
@@ -35,9 +32,11 @@ from kerness.exceptions import (
     ProviderError,
     ProviderHTTPError,
     ProviderNetworkError,
+    ProviderRefusedError,
     SessionError,
 )
 from kerness.gameplan_loader import GameplanConfig, load_gameplan
+from kerness.mcp import McpServer
 from kerness.memory import (
     CuratedMemory,
     FileMemory,
@@ -67,7 +66,15 @@ from kerness.role_loader import (
     list_builtin_roles,
     load_role,
 )
-from kerness.session import Message, RunControl, Session, SessionResult, SessionRun, ToolContext
+from kerness.session import (
+    Message,
+    RunControl,
+    Session,
+    SessionResult,
+    SessionRun,
+    ToolContext,
+    run,
+)
 from kerness.skill_loader import (
     SkillConfig,
     list_builtin_skills,
@@ -79,6 +86,7 @@ from kerness.toolschema import ToolDialect
 
 __all__ = [
     # Core
+    "run",
     "Session",
     "SessionResult",
     "SessionRun",
@@ -130,6 +138,7 @@ __all__ = [
     "ToolSpec",
     "ToolCall",
     "ToolDialect",
+    "McpServer",
     # Memory
     "Memory",
     "MemoryStore",
@@ -144,6 +153,7 @@ __all__ = [
     "ProviderHTTPError",
     "ProviderNetworkError",
     "ProviderEmptyResponseError",
+    "ProviderRefusedError",
     "SessionError",
     "GameplanLoadError",
 ]

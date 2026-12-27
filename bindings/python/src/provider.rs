@@ -16,7 +16,7 @@
 use std::sync::Arc;
 
 use kerness::error::{Error, Result};
-use kerness::http::{self, Headers, HttpTransport, UreqTransport};
+use kerness::http::{self, Exchange, Headers, HttpTransport, OnEvent, UreqTransport};
 use kerness::provider::{
     supplied_chat_dispatch, supplied_chat_with_retries, supplied_context_window,
     supplied_effective_dialect, supplied_effective_effort, supplied_note_native_tools_rejected,
@@ -24,7 +24,7 @@ use kerness::provider::{
     CustomConfig, CustomProvider, OpenAiConfig, OpenAiProvider, OpenRouterConfig,
     OpenRouterProvider, Provider, ProviderBase, ProviderResponse, ReasoningEffort, CLAUDE_BASE_URL,
     DEFAULT_BACKOFF_SEC, DEFAULT_CLAUDE_MAX_TOKENS, DEFAULT_REQUEST_TIMEOUT_SEC, DEFAULT_RETRIES,
-    DEFAULT_TEMPERATURE, DEFAULT_TOP_P, OPENAI_BASE_URL, OPENROUTER_BASE_URL,
+    OPENAI_BASE_URL, OPENROUTER_BASE_URL,
 };
 use kerness::tooling::ToolSpec;
 use kerness::toolschema::ToolDialect;
@@ -35,6 +35,7 @@ use serde_json::{Map, Value};
 
 use crate::convert::{optional_map, value_from_py, value_to_py};
 use crate::errors::{from_py, to_py, Catch, Raise};
+use crate::interrupt::{through, Noticed};
 use crate::types::{
     dialect_from_py, dialect_to_py, messages_from_py, messages_to_py, optional_headers, tool_specs,
     tool_specs_to_py, PyProviderResponse,
@@ -164,8 +165,8 @@ impl PyProviderCore {
         retries=DEFAULT_RETRIES,
         backoff_sec=DEFAULT_BACKOFF_SEC,
         interval_sec=None,
-        temperature=DEFAULT_TEMPERATURE,
-        top_p=DEFAULT_TOP_P,
+        temperature=None,
+        top_p=None,
         max_tokens=None,
         app_url=String::new(),
         app_name=String::new(),
@@ -179,8 +180,8 @@ impl PyProviderCore {
         retries: u32,
         backoff_sec: f64,
         interval_sec: Option<f64>,
-        temperature: f64,
-        top_p: f64,
+        temperature: Option<f64>,
+        top_p: Option<f64>,
         max_tokens: Option<i64>,
         app_url: String,
         app_name: String,
@@ -210,8 +211,8 @@ impl PyProviderCore {
         retries=DEFAULT_RETRIES,
         backoff_sec=DEFAULT_BACKOFF_SEC,
         interval_sec=None,
-        temperature=DEFAULT_TEMPERATURE,
-        top_p=DEFAULT_TOP_P,
+        temperature=None,
+        top_p=None,
         max_tokens=None,
         output_schema=None,
         strict_json_schema=true,
@@ -226,8 +227,8 @@ impl PyProviderCore {
         retries: u32,
         backoff_sec: f64,
         interval_sec: Option<f64>,
-        temperature: f64,
-        top_p: f64,
+        temperature: Option<f64>,
+        top_p: Option<f64>,
         max_tokens: Option<i64>,
         output_schema: Option<&Bound<'_, PyAny>>,
         strict_json_schema: bool,
@@ -268,10 +269,12 @@ impl PyProviderCore {
         retries=DEFAULT_RETRIES,
         backoff_sec=DEFAULT_BACKOFF_SEC,
         interval_sec=None,
-        temperature=DEFAULT_TEMPERATURE,
+        temperature=None,
         max_tokens=DEFAULT_CLAUDE_MAX_TOKENS,
         oauth=false,
         context_window=None,
+        extra_headers=None,
+        extra_body=None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn claude(
@@ -281,17 +284,19 @@ impl PyProviderCore {
         retries: u32,
         backoff_sec: f64,
         interval_sec: Option<f64>,
-        temperature: f64,
+        temperature: Option<f64>,
         max_tokens: i64,
         oauth: bool,
         context_window: Option<usize>,
-    ) -> Self {
+        extra_headers: Option<&Bound<'_, PyAny>>,
+        extra_body: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
         let credential = if oauth {
             ClaudeCredential::OAuth(api_key)
         } else {
             ClaudeCredential::ApiKey(api_key)
         };
-        PyProviderCore::backend(ClaudeProvider::new(ClaudeConfig {
+        Ok(PyProviderCore::backend(ClaudeProvider::new(ClaudeConfig {
             credential,
             base_url,
             timeout_sec,
@@ -301,7 +306,9 @@ impl PyProviderCore {
             temperature,
             max_tokens,
             context_window,
-        }))
+            extra_headers: optional_headers(extra_headers)?,
+            extra_body: optional_map(extra_body)?,
+        })))
     }
 
     #[staticmethod]
@@ -313,8 +320,8 @@ impl PyProviderCore {
         retries=DEFAULT_RETRIES,
         backoff_sec=DEFAULT_BACKOFF_SEC,
         interval_sec=None,
-        temperature=DEFAULT_TEMPERATURE,
-        top_p=DEFAULT_TOP_P,
+        temperature=None,
+        top_p=None,
         max_tokens=None,
         extra_headers=None,
         extra_body=None,
@@ -329,8 +336,8 @@ impl PyProviderCore {
         retries: u32,
         backoff_sec: f64,
         interval_sec: Option<f64>,
-        temperature: f64,
-        top_p: f64,
+        temperature: Option<f64>,
+        top_p: Option<f64>,
         max_tokens: Option<i64>,
         extra_headers: Option<&Bound<'_, PyAny>>,
         extra_body: Option<&Bound<'_, PyAny>>,
@@ -350,6 +357,7 @@ impl PyProviderCore {
             extra_headers: optional_headers(extra_headers)?,
             extra_body: optional_map(extra_body)?,
             context_window,
+            ..CustomConfig::default()
         });
         let model_config = provider.model_config().clone();
         Ok(PyProviderCore {
@@ -362,6 +370,7 @@ impl PyProviderCore {
     #[pyo3(signature = (model, messages, tools=None, reasoning_effort=None))]
     fn chat(
         &self,
+        py: Python<'_>,
         model: &str,
         messages: &Bound<'_, PyAny>,
         tools: Option<&Bound<'_, PyAny>>,
@@ -371,10 +380,9 @@ impl PyProviderCore {
         let messages = messages_from_py(messages)?;
         let tools = tool_specs(tools)?;
         let effort = effort_from_py(reasoning_effort)?;
-        // The GIL is held throughout: the request goes out through a transport
-        // that calls back into Python, so releasing it here would only mean
-        // taking it again one frame down.
-        let response = provider.chat(model, &messages, tools.as_deref(), effort);
+        let response = through(py, || {
+            provider.chat(model, &messages, tools.as_deref(), effort)
+        })?;
         Ok(PyProviderResponse::adopt(response.raise()?))
     }
 
@@ -441,8 +449,10 @@ impl PyProviderCore {
 
     /// Send a request through *owner*, retrying on failure.
     #[pyo3(signature = (owner, model, messages, purpose="", tools=None, reasoning_effort=None))]
+    #[allow(clippy::too_many_arguments)]
     fn chat_with_retries(
         &self,
+        py: Python<'_>,
         owner: &Bound<'_, PyAny>,
         model: &str,
         messages: &Bound<'_, PyAny>,
@@ -453,14 +463,12 @@ impl PyProviderCore {
         let messages = messages_from_py(messages)?;
         let tools = tool_specs(tools)?;
         let effort = effort_from_py(reasoning_effort)?;
-        let response = supplied_chat_with_retries(
-            &self.view(owner)?,
-            model,
-            &messages,
-            purpose,
-            tools.as_deref(),
-            effort,
-        );
+        let view = self.view(owner)?;
+        // Without the lock, or everybody else would sit out the wait before
+        // another attempt as well.
+        let response = through(py, || {
+            supplied_chat_with_retries(&view, model, &messages, purpose, tools.as_deref(), effort)
+        })?;
         Ok(PyProviderResponse::adopt(response.raise()?))
     }
 
@@ -468,6 +476,7 @@ impl PyProviderCore {
     #[pyo3(signature = (owner, model, messages, tools=None, reasoning_effort=None))]
     fn chat_dispatch(
         &self,
+        py: Python<'_>,
         owner: &Bound<'_, PyAny>,
         model: &str,
         messages: &Bound<'_, PyAny>,
@@ -477,13 +486,10 @@ impl PyProviderCore {
         let messages = messages_from_py(messages)?;
         let tools = tool_specs(tools)?;
         let effort = effort_from_py(reasoning_effort)?;
-        let response = supplied_chat_dispatch(
-            &self.view(owner)?,
-            model,
-            &messages,
-            tools.as_deref(),
-            effort,
-        );
+        let view = self.view(owner)?;
+        let response = through(py, || {
+            supplied_chat_dispatch(&view, model, &messages, tools.as_deref(), effort)
+        })?;
         Ok(PyProviderResponse::adopt(response.raise()?))
     }
 }
@@ -556,6 +562,7 @@ impl Provider for PyProvider {
                 .getattr("tool_dialect")
                 .and_then(|value| dialect_from_py(&value))
         })
+        .noticed()
         .unwrap_or(ToolDialect::Text)
     }
 
@@ -566,6 +573,7 @@ impl Provider for PyProvider {
                 .call_method0("_chat_accepts_tools")
                 .and_then(|value| value.extract::<bool>())
         })
+        .noticed()
         .unwrap_or(false)
     }
 
@@ -576,6 +584,7 @@ impl Provider for PyProvider {
                 .call_method0("effective_dialect")
                 .and_then(|value| dialect_from_py(&value))
         })
+        .noticed()
         .unwrap_or(ToolDialect::Text)
     }
 
@@ -588,6 +597,7 @@ impl Provider for PyProvider {
                 .bind(py)
                 .call_method1("context_window", (model,))
                 .and_then(|value| value.extract::<Option<usize>>())
+                .noticed()
                 .ok()
                 .flatten()
         })
@@ -601,6 +611,7 @@ impl Provider for PyProvider {
                 .call_method1("note_native_tools_rejected", (raised,))
                 .and_then(|value| value.extract::<bool>())
         })
+        .noticed()
         .unwrap_or(false)
     }
 
@@ -612,6 +623,7 @@ impl Provider for PyProvider {
                 .call_method1("note_reasoning_effort_rejected", (raised,))
                 .and_then(|value| value.extract::<bool>())
         })
+        .noticed()
         .unwrap_or(false)
     }
 
@@ -673,6 +685,7 @@ fn accepts(owner: &Bound<'_, PyAny>, probe: &str) -> bool {
     owner
         .call_method0(probe)
         .and_then(|value| value.extract::<bool>())
+        .noticed()
         .unwrap_or(false)
 }
 
@@ -715,8 +728,18 @@ pub fn convert_messages_for_claude<'py>(
 ///
 /// Resolved at call time rather than at install time, which is the whole
 /// point: a test that patches that attribute intercepts the request without
-/// any provider knowing there was something to intercept.
+/// any provider knowing there was something to intercept. A stream has no such
+/// name to go through, so one is offered only while that attribute is still the
+/// function this module put there — whoever replaced it wants to see every
+/// request.
 struct PyTransport;
+
+/// Whether `kerness.provider.http_post_json` is the one that shipped.
+fn transport_is_unpatched(py: Python<'_>) -> PyResult<bool> {
+    let current = py.import("kerness.provider")?.getattr("http_post_json")?;
+    let shipped = py.import("kerness._core")?.getattr("http_post_json")?;
+    Ok(current.is(&shipped))
+}
 
 impl HttpTransport for PyTransport {
     fn post_json(
@@ -741,6 +764,31 @@ impl HttpTransport for PyTransport {
         })
         .catch()
     }
+
+    fn streams(&self) -> bool {
+        Python::with_gil(transport_is_unpatched)
+            .noticed()
+            .unwrap_or(false)
+    }
+
+    /// Whoever calls may hold the interpreter lock, and a reply can take minutes
+    /// to arrive. It is let go of for the wait, so that other Python threads keep
+    /// running between events.
+    fn post_events(
+        &self,
+        url: &str,
+        payload: &Value,
+        headers: &Headers,
+        timeout_sec: u64,
+        on_event: OnEvent<'_>,
+    ) -> Result<Option<Value>> {
+        Exchange::for_events(url, payload, headers, timeout_sec)?.follow(
+            |exchange, patience| {
+                Python::with_gil(|py| py.allow_threads(|| exchange.next(patience)))
+            },
+            on_event,
+        )
+    }
 }
 
 /// Route the built-in backends through Python's `http_post_json`.
@@ -764,8 +812,8 @@ pub fn http_post_json<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let payload = value_from_py(payload)?;
     let headers = optional_headers(headers)?;
-    let response = py
-        .allow_threads(|| UreqTransport.post_json(url, &payload, &headers, timeout))
-        .raise()?;
-    value_to_py(py, &response)
+    let response = through(py, || {
+        UreqTransport.post_json(url, &payload, &headers, timeout)
+    })?;
+    value_to_py(py, &response.raise()?)
 }

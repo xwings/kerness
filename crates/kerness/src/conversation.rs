@@ -6,8 +6,9 @@
 //! session needs.
 //!
 //! [`Turn`] therefore keeps the speaker as a field rather than a string
-//! prefix, and [`Conversation::render`] puts it back. The public transcript is
-//! kept alongside it here too, so the two cannot fall out of step.
+//! prefix, and [`Conversation::render`] puts it back, differently for each
+//! agent: to a model, the assistant role means "you said this". The public
+//! transcript is kept alongside it here too, so the two cannot fall out of step.
 
 use serde::{Deserialize, Serialize};
 
@@ -37,8 +38,8 @@ pub struct Message {
     pub sender: String,
     pub content: String,
     pub round_idx: i64,
-    /// Transcript category: `turn`, `orchestrator`, `summary`, `system`, or
-    /// `final_summary`.
+    /// Transcript category: `turn`, `orchestrator`, `final_summary`, `result`,
+    /// `system` for a notice, or `user` for a follow-up.
     pub msg_type: String,
 }
 
@@ -84,18 +85,21 @@ impl Turn {
         }
     }
 
-    /// Render this turn for a provider.
+    /// Render this turn as *viewer* is shown it.
     ///
-    /// An assistant turn regains its `[Speaker]` prefix. A directive is passed
-    /// through unchanged.
-    pub fn render(&self) -> ChatMessage {
+    /// The viewer's own turns come back as it wrote them. What anybody else
+    /// said is something the viewer is told, so it arrives in the user role
+    /// under a `[Speaker]` prefix: a model shown another agent's words as its
+    /// own takes that agent's position for its own as well. What nobody said, a
+    /// directive or a tool result, is passed through unchanged. No agent has
+    /// the empty name, so rendering for it names every speaker.
+    pub fn render(&self, viewer: &str) -> ChatMessage {
         if self.speaker.is_empty() {
             ChatMessage::new(self.role.clone(), self.content.clone())
+        } else if self.speaker == viewer {
+            ChatMessage::new("assistant", self.content.clone())
         } else {
-            ChatMessage::new(
-                self.role.clone(),
-                format!("[{}] {}", self.speaker, self.content),
-            )
+            ChatMessage::new("user", format!("[{}] {}", self.speaker, self.content))
         }
     }
 }
@@ -123,13 +127,34 @@ impl Conversation {
         self.raw("user", content);
     }
 
-    /// Record an already-rendered message verbatim.
+    /// Record what the person the session works for said in the middle of it.
     ///
-    /// Used for tool exchanges when the session is configured to keep them in
-    /// the shared conversation — their `[Tool:name]` prefix is part of the
-    /// content, not a speaker.
+    /// The first thing they say is the topic, and a report carries that already.
+    /// Whatever comes later has to be in the transcript, or the answer to it
+    /// reads as an answer to nothing.
+    pub fn ask(&mut self, content: &str) {
+        self.directive(content);
+        self.transcript.push(Message {
+            sender: "user".into(),
+            content: content.into(),
+            round_idx: 0,
+            msg_type: "user".into(),
+        });
+    }
+
+    /// Record an already-rendered message verbatim, said by nobody.
     pub fn raw(&mut self, role: impl Into<String>, content: impl Into<String>) {
         self.turns.push(Turn::new(role, "", content));
+    }
+
+    /// Record one message of the tool exchange *speaker* had, for a session
+    /// configured to keep those in the shared conversation.
+    ///
+    /// The calls are the agent's own words. The results are nobody's: their
+    /// `[Tool:name]` prefix is part of the content, not a speaker.
+    pub fn exchange(&mut self, speaker: &str, role: &str, content: &str) {
+        let speaker = if role == "assistant" { speaker } else { "" };
+        self.turns.push(Turn::new(role, speaker, content));
     }
 
     /// Record what an agent said, in both the conversation and transcript.
@@ -159,9 +184,10 @@ impl Conversation {
         });
     }
 
-    /// Render every turn as provider-shaped messages.
-    pub fn render(&self) -> Vec<ChatMessage> {
-        self.turns.iter().map(Turn::render).collect()
+    /// Render every turn as provider-shaped messages for *viewer*. See
+    /// [`Turn::render`].
+    pub fn render(&self, viewer: &str) -> Vec<ChatMessage> {
+        self.turns.iter().map(|turn| turn.render(viewer)).collect()
     }
 
     /// The turns themselves, oldest first.
@@ -207,18 +233,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_agent_turn_regains_its_speaker_prefix() {
+    fn only_an_agents_own_words_reach_it_as_its_own() {
         let turn = Turn::new("assistant", "Alice", "hello");
         assert_eq!(
-            turn.render(),
-            ChatMessage::new("assistant", "[Alice] hello")
+            turn.render("Alice"),
+            ChatMessage::new("assistant", "hello"),
+            "and without the prefix, which it would otherwise learn to write"
+        );
+        for other in ["Bob", ""] {
+            assert_eq!(
+                turn.render(other),
+                ChatMessage::new("user", "[Alice] hello"),
+                "for {other:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_shared_tool_call_belongs_to_whoever_made_it_and_its_result_to_nobody() {
+        let mut conversation = Conversation::new();
+        conversation.exchange("Alice", "assistant", "calling");
+        conversation.exchange("Alice", "user", "[Tool:x] result");
+        let roles = |viewer: &str| {
+            let rendered = conversation.render(viewer);
+            rendered
+                .into_iter()
+                .map(|message| (message.role, message.content))
+                .collect::<Vec<_>>()
+        };
+        let result = ("user".to_string(), "[Tool:x] result".to_string());
+        assert_eq!(
+            roles("Alice"),
+            [("assistant".into(), "calling".into()), result.clone()]
+        );
+        assert_eq!(
+            roles("Bob"),
+            [("user".into(), "[Alice] calling".into()), result]
         );
     }
 
     #[test]
     fn a_directive_is_rendered_unchanged() {
         let turn = Turn::new("user", "", "the topic");
-        assert_eq!(turn.render(), ChatMessage::new("user", "the topic"));
+        assert_eq!(turn.render("Alice"), ChatMessage::new("user", "the topic"));
     }
 
     #[test]

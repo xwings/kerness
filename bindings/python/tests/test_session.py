@@ -6,17 +6,17 @@ from threading import Barrier, Event, Lock, get_ident
 
 import pytest
 
+from kerness import stream
 from kerness.access import AccessPolicy
 from kerness.channel import ConsoleChannel, FileChannel, MultiChannel
 from kerness.exceptions import AccessDeniedError, ProviderHTTPError, SessionError
-from kerness.gameplan_loader import list_builtin_gameplans
 from kerness.memory import MemoryStore
 from kerness.provider import Provider, ProviderResponse
 from kerness.session import RunControl, Session, SessionResult, SessionRun, ToolContext
 from kerness.skill_loader import load_skill
 from kerness.tooling import ToolSpec
 from kerness.toolschema import ToolDialect
-from tests.conftest import CaptureChannel, MockProvider, SequenceMockProvider
+from tests.conftest import ROUTED, CaptureChannel, MockProvider, SequenceMockProvider
 
 
 def confined(tmp_path, **kwargs):
@@ -35,7 +35,7 @@ class TestOrchestratorDrivenFlow:
              **kwargs):
         provider = SequenceMockProvider(responses=responses)
         session = Session(
-            gameplan="debate",
+            gameplan=ROUTED,
             topic=topic,
             provider=provider,
             channel=CaptureChannel(),
@@ -137,7 +137,7 @@ class TestAddAgent:
         asserted on the same object that proves each seat landed in the role
         its call named — a builder that returns None is a builder nobody can
         use as documented."""
-        session = Session(gameplan="debate", topic="Test")
+        session = Session(gameplan=ROUTED, topic="Test")
         returned = (
             session
             .add_agent("Alice", model="m", persona="Engineer")
@@ -151,7 +151,7 @@ class TestAddAgent:
         assert session._agents[-1].is_orchestrator is True
 
     def test_duplicate_orchestrator_raises(self):
-        session = Session(gameplan="debate", topic="Test")
+        session = Session(gameplan=ROUTED, topic="Test")
         session.add_agent("Mod1", model="m", role="orchestrator")
         with pytest.raises(SessionError, match="already has an orchestrator"):
             session.add_agent("Mod2", model="m", role="orchestrator")
@@ -160,7 +160,7 @@ class TestAddAgent:
         """The default has to fall this way. The orchestrator is a privileged
         singleton that conducts the run, so an agent that named nothing must
         join the conversation rather than take it over."""
-        session = Session(gameplan="debate", topic="Test")
+        session = Session(gameplan=ROUTED, topic="Test")
         session.add_agent("Alice", model="m")
 
         assert session._agents[0].role is None
@@ -170,7 +170,7 @@ class TestAddAgent:
         """The security-relevant case: prose that reads like the built-in name
         is still prose. Privilege comes from a file declaring
         ``position: orchestrator``, never from a substring a caller wrote."""
-        session = Session(gameplan="debate", topic="Test")
+        session = Session(gameplan=ROUTED, topic="Test")
         session.add_agent("Prose", model="m", role="orchestrator, but sceptical")
 
         assert session._agents[0].position == "participant"
@@ -182,7 +182,7 @@ class TestAddAgent:
             "---\nname: chair\nposition: orchestrator\n---\n\nYou chair.\n",
             encoding="utf-8",
         )
-        session = Session(gameplan="debate", topic="Test")
+        session = Session(gameplan=ROUTED, topic="Test")
         session.add_agent("Filed", model="m", role=str(path))
 
         assert session._agents[0].position == "orchestrator"
@@ -191,7 +191,7 @@ class TestAddAgent:
         assert Path(session._agents[0].role).is_absolute()
 
     def test_a_builtin_name_seats_by_its_frontmatter(self):
-        session = Session(gameplan="debate", topic="Test")
+        session = Session(gameplan=ROUTED, topic="Test")
         session.add_agent("Named", model="m", role="orchestrator")
 
         assert session._agents[0].position == "orchestrator"
@@ -199,7 +199,7 @@ class TestAddAgent:
     def test_a_role_file_that_is_not_there_raises_where_it_was_named(self):
         """At the call, not at ``run()``: a typo is knowable the moment it is
         written, and nothing about it waits on the rest of the session."""
-        session = Session(gameplan="debate", topic="Test")
+        session = Session(gameplan=ROUTED, topic="Test")
         with pytest.raises(SessionError, match="nonexistent.md"):
             session.add_agent("Alice", model="m", role="roles/nonexistent.md")
 
@@ -217,7 +217,7 @@ class TestAccessControl:
         # inside the world the policy describes.
         policy.workspace = tmp_path
         return Session(
-            gameplan="debate",
+            gameplan=ROUTED,
             topic="Test",
             provider=MockProvider(),
             turn_delay_sec=0,
@@ -333,7 +333,7 @@ class TestToolCalls:
         data = tmp_path / "data.txt"
         data.write_text("pong", encoding="utf-8")
         session = Session(
-            gameplan="debate",
+            gameplan=ROUTED,
             topic="Test tools",
             provider=provider,
             turn_delay_sec=0,
@@ -595,6 +595,133 @@ class TestOwnedRunBoundary:
         assert len(provider.calls) == 1
 
 
+class TestTakingARunUpAgain:
+    """The engine's part is tested in Rust. These are about the handle."""
+
+    def _start(self, tmp_path, replies, model="m", **options):
+        harness = tmp_path / "solo.md"
+        harness.write_text("---\nname: solo\n---\nAnswer.\n", encoding="utf-8")
+        provider = SequenceMockProvider(replies)
+        session = Session(
+            str(harness), "the tide", provider=provider, model=model,
+            channel=CaptureChannel(), turn_delay_sec=0, memory="",
+            session_file=str(tmp_path / "run.json"),
+            access_policy=confined(tmp_path),
+        )
+        return session.start(**options), provider
+
+    def test_a_complete_run_can_be_asked_something_more(self, tmp_path):
+        run, provider = self._start(tmp_path, ["At noon.", "And at midnight."])
+        assert [(agent.name, agent.model) for agent in run.agents] == [("solo", "m")]
+        assert run.run()["result"]["final_summary"] == "At noon."
+        run.follow_up("And after that?")
+        assert run.outcome() is None
+        assert run.run()["result"]["final_summary"] == "And at midnight."
+        assert "And after that?" in str(provider.calls[-1]["messages"])
+
+    def test_a_run_goes_on_under_another_limit(self, tmp_path):
+        run, provider = self._start(
+            tmp_path, ["At noon."], budget={"max_provider_operations": 0}
+        )
+        assert run.run()["reason"]["kind"] == "budget_exceeded"
+        assert provider.calls == []
+        run.set_budget({"max_provider_operations": 1})
+        run.reopen()
+        assert run.run()["reason"] == {"kind": "completed"}
+        with pytest.raises(ValueError, match="unknown field"):
+            run.set_budget({"tokens": 5})
+
+    def test_a_saved_run_is_taken_up_under_another_model_only_when_asked(self, tmp_path):
+        run, _ = self._start(tmp_path, ["At noon."], budget={"max_provider_operations": 0})
+        run.run()
+        with pytest.raises(SessionError, match="model"):
+            self._start(tmp_path, ["At noon."], model="another")
+        run, provider = self._start(tmp_path, ["At noon."], model="another", adapt=True)
+        run.reopen()
+        assert run.run()["reason"] == {"kind": "completed"}
+        assert provider.calls[0]["model"] == "another"
+
+    def test_a_run_that_needs_an_answer_says_so_and_stays_where_it_is(self, tmp_path):
+        run, provider = self._start(tmp_path, ["At noon."], mode="host_driven")
+        with pytest.raises(SessionError, match="step"):
+            run.run()
+        run.step({"kind": "select_agent", "agent": "solo", "instruction": ""})
+        assert len(provider.calls) <= 1
+        assert run.outcome() is None
+
+
+class TestWatchingAReplyBeingWritten:
+    """``delta_sink`` hears the reply; ``kerness.stream`` is how one is told."""
+
+    class Typist(Provider):
+        """Writes its reply a word at a time, and starts over once."""
+
+        def __init__(self):
+            super().__init__(retries=0, backoff_sec=0)
+            self.listened = []
+
+        def chat(self, model, messages):
+            self.listened.append(stream.listening())
+            stream.emit("Lost ")
+            stream.discard()
+            stream.emit("Let me think.", reasoning=True)
+            for word in ("High ", "tide."):
+                stream.emit(word)
+            return ProviderResponse(content="High tide.", model=model)
+
+    def _started(self, tmp_path, delta_sink):
+        provider = self.Typist()
+        path = tmp_path / "solo.md"
+        path.write_text("---\nname: solo\n---\nAnswer.\n", encoding="utf-8")
+        session = Session(
+            gameplan=str(path),
+            topic="The tide", provider=provider, model="m", channel=CaptureChannel(),
+            turn_delay_sec=0, access_policy=confined(tmp_path),
+        )
+        return provider, session.start(delta_sink=delta_sink)
+
+    def test_every_piece_arrives_in_order_with_its_owner(self, tmp_path):
+        heard = []
+        provider, run = self._started(tmp_path, heard.append)
+        while run.step()["status"] != "finished":
+            pass
+
+        assert provider.listened == [True]
+        assert [(d["kind"], d.get("text")) for d in heard] == [
+            ("text", "Lost "),
+            ("discard", None),
+            ("reasoning", "Let me think."),
+            ("text", "High "),
+            ("text", "tide."),
+        ]
+        owner = {"actor": "solo", "purpose": "turn from solo", "turn_id": 1}
+        assert all(owner.items() <= delta.items() for delta in heard)
+        assert not stream.listening()
+
+    def test_a_listener_that_raises_is_heard_about_and_costs_no_reply(self, tmp_path):
+        """The reply was paid for, so the run keeps it and can go on."""
+        calls = []
+
+        def broken(delta):
+            calls.append(delta)
+            raise RuntimeError("the window was closed")
+
+        provider, run = self._started(tmp_path, broken)
+        with pytest.raises(RuntimeError, match="the window was closed"):
+            while run.step()["status"] != "finished":
+                pass
+        assert len(calls) == 1
+        while (step := run.step())["status"] != "finished":
+            pass
+        assert step["outcome"]["reason"]["kind"] == "completed"
+        assert step["outcome"]["result"]["final_summary"] == "High tide."
+        assert len(provider.listened) == 1
+
+    def test_a_listener_has_to_be_callable(self, tmp_path):
+        with pytest.raises(TypeError, match="delta_sink must be callable"):
+            self._started(tmp_path, "not a function")
+
+
 class TestCommandLogGoesToTheChannel:
     """Command attempts are session output like any other.
 
@@ -610,7 +737,7 @@ class TestCommandLogGoesToTheChannel:
         # the command verdict, not where a path lands.
         policy.workspace = tmp_path
         session = Session(
-            gameplan="debate",
+            gameplan=ROUTED,
             topic="Test",
             provider=MockProvider(),
             channel=channel,
@@ -655,7 +782,7 @@ class TestADenialCostsATurnNotTheSession:
         "```\n"
     )
 
-    def _run(self, tmp_path):
+    def _run(self, tmp_path, **kwargs):
         provider = SequenceMockProvider(responses=[
             "@Alice, try running something.",
             self._CMD,
@@ -665,13 +792,15 @@ class TestADenialCostsATurnNotTheSession:
         ])
         channel = CaptureChannel()
         session = Session(
-            gameplan="debate",
+            gameplan=ROUTED,
             topic="Test",
             provider=provider,
             channel=channel,
             turn_delay_sec=0,
             memory=str(tmp_path / "memory.md"),
-            # No access_policy at all — the shipped default is what is on trial.
+            # No access_policy unless a test brings one — the shipped default is
+            # what is on trial.
+            **kwargs,
         )
         session.add_agent("Alice", model="m")
         session.add_agent("Bob", model="m")
@@ -702,16 +831,30 @@ class TestADenialCostsATurnNotTheSession:
         monkeypatch.chdir(tmp_path)
         result, provider, _ = self._run(tmp_path)
 
+        # A stock session allows no command, so it has no such tool to offer.
+        assert "Unknown tool: cmd" in self._followup(provider)
+        assert result.final_summary
+
+    def test_a_command_that_is_not_listed_is_refused_with_what_is(self, tmp_path):
+        """Where some commands are allowed, the refusal has to say which: "no"
+        on its own sets the agent guessing, one call at a time."""
+        policy = AccessPolicy(workspace=tmp_path, allowed_commands=["df *"])
+        result, provider, _ = self._run(tmp_path, access_policy=policy)
+
+        text = self._followup(provider)
+        assert "Approval required for rm -rf /. Allowed here: `df *`" in text
+        assert result.final_summary
+
+    def _followup(self, provider):
+        """Everything the first follow-up call carried."""
         followups = [
             call for call in provider.calls
             if "tool followup" in (call.get("purpose", "") or "")
         ]
         assert followups
-        text = "\n".join(
+        return "\n".join(
             str(m.get("content", "")) for m in followups[0]["messages"]
         )
-        assert "Approval required" in text
-        assert result.final_summary
 
 
 class TestToolExchangePrivacy:
@@ -733,7 +876,7 @@ class TestToolExchangePrivacy:
             "Summary.",
         ])
         session = Session(
-            gameplan="debate",
+            gameplan=ROUTED,
             topic="T",
             provider=provider,
             turn_delay_sec=0,
@@ -783,7 +926,7 @@ class TestToolExchangePrivacy:
             "@Alice, use the tool.", self._CALL, "Done.", "END_SESSION", "Summary.",
         ])
         session = Session(
-            gameplan="debate", topic="T", provider=provider, turn_delay_sec=0,
+            gameplan=ROUTED, topic="T", provider=provider, turn_delay_sec=0,
             memory=str(tmp_path / "memory.md"), tool_results_in_history=True,
             access_policy=confined(tmp_path),
         )
@@ -821,7 +964,7 @@ class TestNativeDialectGuard:
 
     def _session(self, tmp_path, provider, **kwargs):
         session = Session(
-            gameplan="debate", topic="T", provider=provider, turn_delay_sec=0,
+            gameplan=ROUTED, topic="T", provider=provider, turn_delay_sec=0,
             memory=str(tmp_path / "memory.md"), **kwargs,
             access_policy=confined(tmp_path),
         )
@@ -879,7 +1022,8 @@ class TestHarnessToolNarrowing:
             provider=provider,
             turn_delay_sec=0,
             memory=str(tmp_path / "memory.md"),
-            access_policy=confined(tmp_path),
+            # Some command has to be allowed for ``cmd`` to be offered at all.
+            access_policy=AccessPolicy(workspace=tmp_path, allowed_commands=["echo *"]),
         )
         session.add_agent("Alice", model="m")
         session.add_agent("Mod", model="m", role="orchestrator")
@@ -952,7 +1096,7 @@ class TestPerAgentTools:
 
     def _session(self, tmp_path, provider, **agent_kwargs):
         session = Session(
-            gameplan="debate",
+            gameplan=ROUTED,
             topic="T",
             provider=provider,
             turn_delay_sec=0,
@@ -1158,7 +1302,7 @@ class TestPerAgentProviders:
         ])
         channel = CaptureChannel()
         session = Session(
-            gameplan="debate",
+            gameplan=ROUTED,
             topic="Pineapple on pizza",
             channel=channel,
             turn_delay_sec=0,
@@ -1191,7 +1335,7 @@ class TestPerAgentProviders:
         ])
         channel = CaptureChannel()
         session = Session(
-            gameplan="debate",
+            gameplan=ROUTED,
             topic="Test",
             provider=session_provider,
             channel=channel,
@@ -1209,14 +1353,14 @@ class TestPerAgentProviders:
         orch_calls = [c for c in session_provider.calls if "orchestrator" in c.get("purpose", "")]
         assert len(orch_calls) >= 1
 
-    def test_missing_provider_on_some_agents_raises(self):
-        """If no session provider and some agents lack provider, raises error."""
+    def test_a_model_that_leads_nowhere_is_named_with_the_agents_that_wanted_it(self):
+        """Alice brings a provider, so only the other two are looked up."""
         alice_provider = SequenceMockProvider(responses=["ok"])
-        session = Session(gameplan="debate", topic="Test")
+        session = Session(gameplan=ROUTED, topic="Test")
         session.add_agent("Alice", model="m", provider=alice_provider)
         session.add_agent("Bob", model="m")
         session.add_agent("Mod", model="m", role="orchestrator")
-        with pytest.raises(SessionError, match="Missing.*Bob.*Mod"):
+        with pytest.raises(SessionError, match="- Bob, Mod: The model 'm' does not say"):
             session.run()
 
 
@@ -1233,7 +1377,7 @@ class TestSessionDefaults:
             "Summary.",
         ])
         session = Session(
-            gameplan="debate",
+            gameplan=ROUTED,
             topic="Test",
             provider=provider,
             model="house/model",
@@ -1256,7 +1400,7 @@ class TestSessionDefaults:
         """A model name belongs to the backend it was written for, so it is the
         one thing that does not cross a provider boundary."""
         session = Session(
-            gameplan="debate",
+            gameplan=ROUTED,
             topic="Test",
             provider=SequenceMockProvider(responses=["END_SESSION"]),
             model="house/model",
@@ -1270,7 +1414,7 @@ class TestSessionDefaults:
 
     def test_a_model_named_nowhere_says_both_places_to_write_one(self):
         session = Session(
-            gameplan="debate",
+            gameplan=ROUTED,
             topic="Test",
             provider=SequenceMockProvider(responses=["END_SESSION"]),
         )
@@ -1282,12 +1426,68 @@ class TestSessionDefaults:
             session.run()
 
 
+class TestAHarnessFileOnItsOwn:
+    """What a file declares reaches the run with nobody added in Python."""
+
+    TEAM = """---
+name: pair
+model: fast
+reasoning_effort: low
+team:
+  Ann: You look for what breaks.
+  Ben: {role: You settle it., model: slow, tools: []}
+access:
+  write: [out]
+---
+
+Be brief.
+"""
+
+    def session(self, tmp_path, provider, **kwargs):
+        path = tmp_path / "pair.md"
+        path.write_text(self.TEAM, encoding="utf-8")
+        return Session(
+            gameplan=str(path), topic="the port", provider=provider,
+            channel=CaptureChannel(), max_rounds=1, **kwargs,
+        )
+
+    def test_its_team_is_seated_and_can_be_changed_first(self, tmp_path):
+        provider = MockProvider(responses=["Noted."])
+        policy = confined(tmp_path)
+        self.session(tmp_path, provider, access_policy=policy).run()
+        assert [call["model"] for call in provider.calls] == ["fast", "slow"]
+        assert "You are Ann. You look for what breaks." in provider.calls[0]["messages"][0]["content"]
+
+        provider = MockProvider(responses=["Noted."])
+        session = self.session(tmp_path, provider, access_policy=policy)
+        ann, ben = session.team
+        assert (ann.name, ann.role, ben.model) == ("Ann", "You look for what breaks.", "slow")
+        # A keyword replaces one option and leaves what the file said otherwise.
+        session.add_agent(ann)
+        session.add_agent(ben, model="careful")
+        session.run()
+        assert [call["model"] for call in provider.calls] == ["fast", "careful"]
+        assert "You settle it." in provider.calls[1]["messages"][0]["content"]
+
+    def test_what_it_asks_for_is_the_callers_to_grant(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        provider = MockProvider(responses=["Noted."])
+        with pytest.raises(SessionError, match="write under out") as refused:
+            self.session(tmp_path, provider)
+        assert "trust_harness" in str(refused.value)
+        assert provider.calls == []
+
+        trusted = self.session(tmp_path, provider, trust_harness=True)
+        trusted.run()
+        assert "You may write under: out." in provider.calls[0]["messages"][0]["content"]
+
+
 class TestSessionContainment:
     """The one option that composes rather than overrides."""
 
     def confined(self, tmp_path, workspace, agent_workspace):
         session = Session(
-            gameplan="debate",
+            gameplan=ROUTED,
             topic="Test",
             provider=SequenceMockProvider(responses=["END_SESSION", "Summary."]),
             model="house/model",
@@ -1339,7 +1539,7 @@ class TestSessionContainment:
         workspace.mkdir()
         with pytest.raises(AccessDeniedError, match="The memory file resolves to"):
             Session(
-                gameplan="debate",
+                gameplan=ROUTED,
                 topic="Test",
                 provider=SequenceMockProvider(responses=["END_SESSION"]),
                 memory=str(tmp_path / "memory.md"),
@@ -1355,7 +1555,7 @@ class TestSessionContainment:
 
         def build(channel):
             return Session(
-                gameplan="debate",
+                gameplan=ROUTED,
                 topic="Test",
                 provider=SequenceMockProvider(responses=["END_SESSION"]),
                 memory=str(workspace / "memory.md"),
@@ -1438,6 +1638,8 @@ class TestSessionErrors:
             assert step["outcome"]["error"] == {"ProviderHttp": {
                 "status_code": error.status_code, "url": error.url, "body": error.body,
             }}
+            assert isinstance(run.error, ProviderHTTPError)
+            assert str(run.error) == str(error)
         else:
             with pytest.raises(ProviderHTTPError) as raised:
                 session.run()
@@ -1448,42 +1650,49 @@ class TestSessionErrors:
         assert len(provider.calls) == len(replies) + (2 if phase == "batch" else 1)
         assert effects == ([{}] if phase == "tool_followup" else [])
 
-    def test_each_missing_piece_of_a_run_is_named_by_the_error(self):
+    def test_each_missing_piece_of_a_run_is_named_by_the_error(self, monkeypatch):
         """Three ways to be unconfigured, three different messages. They share
         one code path in `run()`'s pre-flight, and a single generic
         "cannot run" would satisfy all three while telling the caller nothing
         about which one they actually left out."""
-        no_provider = Session(gameplan="debate", topic="Test")
+        no_provider = Session(gameplan=ROUTED, topic="Test")
         no_provider.add_agent("Alice", model="m")
         no_provider.add_agent("Mod", model="m", role="orchestrator")
-        with pytest.raises(SessionError, match="No provider|Missing"):
+        with pytest.raises(SessionError, match="does not say who serves it"):
             no_provider.run()
 
+        monkeypatch.delenv("KERNESS_MODEL", raising=False)
+        no_model = Session(gameplan=ROUTED, topic="Test")
+        no_model.add_agent("Alice")
+        no_model.add_agent("Mod", role="orchestrator")
+        with pytest.raises(SessionError, match="No model configured for Alice, Mod"):
+            no_model.run()
+
         no_topic = Session(
-            gameplan="debate", topic="", provider=MockProvider(responses=["ok"])
+            gameplan=ROUTED, topic="", provider=MockProvider(responses=["ok"])
         )
         no_topic.add_agent("Alice", model="m")
         with pytest.raises(SessionError, match="No topic"):
             no_topic.run()
 
         no_agents = Session(
-            gameplan="debate", topic="Test",
+            gameplan=ROUTED, topic="Test",
             provider=MockProvider(responses=["ok"]),
         )
         no_agents.add_agent("Mod", model="m", role="orchestrator")
         with pytest.raises(SessionError, match="No participant"):
             no_agents.run()
 
-    def test_every_bundled_gameplan_refuses_to_run_without_an_orchestrator(self):
-        """Enumerated rather than listed, so a fourth bundled gameplan cannot
-        ship without this check applying to it."""
-        for name in list_builtin_gameplans():
-            provider = MockProvider(responses=["ok"])
-            session = Session(gameplan=name, topic="Test", provider=provider)
-            session.add_agent("Alice", model="m")
-            session.add_agent("Bob", model="m")
-            with pytest.raises(SessionError, match="orchestrator"):
-                session.run()
+    @pytest.mark.parametrize("name", ["debate", "discussion", "research"])
+    def test_a_gameplan_written_for_an_orchestrator_does_not_run_without(self, name):
+        """Its body is the orchestrator's manual, and a caller that brings a cast
+        of its own can forget to bring somebody to read it."""
+        provider = MockProvider(responses=["ok"])
+        session = Session(gameplan=name, topic="Test", provider=provider)
+        session.add_agent("Alice", model="m")
+        session.add_agent("Bob", model="m")
+        with pytest.raises(SessionError, match="orchestrator"):
+            session.run()
 
 
 class TestSessionResult:
@@ -1504,7 +1713,7 @@ class TestSessionResult:
             "END_SESSION", "Summary.",
         ])
         session = Session(
-            gameplan="debate", topic="Test", provider=provider,
+            gameplan=ROUTED, topic="Test", provider=provider,
             turn_delay_sec=0, memory=str(tmp_path / "memory.md"),
             access_policy=confined(tmp_path),
         )
@@ -1526,7 +1735,7 @@ class TestSessionResult:
             "Final summary text.",
         ])
         session = Session(
-            gameplan="debate",
+            gameplan=ROUTED,
             topic="Test",
             provider=provider,
             channel=CaptureChannel(),
@@ -1566,7 +1775,7 @@ class TestSkillInjection:
             "@Alice, speak.", "Response.", "END_SESSION", "Done.",
         ])
         session = Session(
-            gameplan="debate", topic="Test", provider=provider,
+            gameplan=ROUTED, topic="Test", provider=provider,
             channel=CaptureChannel(), turn_delay_sec=0,
             memory=str(tmp_path / "memory.md"),
             access_policy=confined(tmp_path),
@@ -1668,7 +1877,7 @@ class TestSkillInjection:
             "requires-tools: [write_file]\n---\n\nBody.\n"
         )
         session = Session(
-            gameplan="debate", topic="Test",
+            gameplan=ROUTED, topic="Test",
             provider=SequenceMockProvider(responses=["END_SESSION"]),
             channel=CaptureChannel(), turn_delay_sec=0,
             memory=str(tmp_path / "memory.md"),
@@ -1690,7 +1899,7 @@ class TestSkillToolEndToEnd:
 
     def _session(self, tmp_path, provider, **kwargs):
         session = Session(
-            gameplan="debate", topic="T", provider=provider, turn_delay_sec=0,
+            gameplan=ROUTED, topic="T", provider=provider, turn_delay_sec=0,
             channel=CaptureChannel(), memory=str(tmp_path / "memory.md"), **kwargs,
             access_policy=confined(tmp_path),
         )
@@ -1783,7 +1992,7 @@ class TestSkillToolEndToEnd:
             "END_SESSION", "Done.",
         ])
         session = Session(
-            gameplan="debate", topic="T", provider=provider, turn_delay_sec=0,
+            gameplan=ROUTED, topic="T", provider=provider, turn_delay_sec=0,
             channel=CaptureChannel(), memory=str(tmp_path / "memory.md"),
             access_policy=confined(tmp_path),
         )
@@ -1810,7 +2019,7 @@ class TestSkillToolEndToEnd:
 class TestResultShaping:
     """The gameplan's `result:` block shapes SessionResult.fields."""
 
-    def _session(self, tmp_path, provider, gameplan="debate"):
+    def _session(self, tmp_path, provider, gameplan=ROUTED):
         session = Session(
             gameplan=gameplan, topic="T", provider=provider, turn_delay_sec=0,
             channel=CaptureChannel(), memory=str(tmp_path / "memory.md"),
@@ -1887,7 +2096,7 @@ class TestOrchestratorPromptOverride:
 
     def _run(self, tmp_path, provider, **kwargs):
         session = Session(
-            gameplan="debate", topic="Pineapple", provider=provider,
+            gameplan=ROUTED, topic="Pineapple", provider=provider,
             turn_delay_sec=0, channel=CaptureChannel(),
             memory=str(tmp_path / "memory.md"),
             access_policy=confined(tmp_path),
@@ -2088,50 +2297,49 @@ class TestHarnessDrivenLimits:
         assert result.end_reason == "max_rounds"
 
 
-class TestOrchestratorIsRequiredToRun:
-    """The harness may make an orchestrator optional; a run may not.
+class TestAnOrchestratorIsTheHarnessesChoice:
+    """A harness says whether it needs somebody to lead it. One that does is
+    refused without, and one that does not runs its agents itself."""
 
-    Only one loop shape exists and it is orchestrator-driven. Permitting the
-    configuration and then failing inside the loop turned a misconfiguration
-    into a bare StopIteration with no message.
-    """
-
-    def _gameplan(self, tmp_path):
-        path = tmp_path / "noorch.md"
+    def _session(self, tmp_path, orchestrator, responses):
+        path = tmp_path / "plan.md"
         path.write_text(
-            "---\nname: noorch\nagents:\n  orchestrator: false\n"
-            "loop:\n  terminate_on: [DONE]\n---\n\nGo.\n"
+            f"---\nname: plan\nagents:\n  orchestrator: {orchestrator}\n"
+            "loop:\n  terminate_on: [DONE]\n---\n\nWork on {topic}.\n"
         )
-        return str(path)
-
-    def _session(self, tmp_path):
+        provider = SequenceMockProvider(responses=responses)
         session = Session(
-            gameplan=self._gameplan(tmp_path), topic="T",
-            provider=SequenceMockProvider(responses=["DONE", "Summary."]),
+            gameplan=str(path), topic="the pump", provider=provider, model="m",
             turn_delay_sec=0, channel=CaptureChannel(),
             memory=str(tmp_path / "memory.md"),
             access_policy=confined(tmp_path),
         )
-        session.add_agent("Alice", model="m")
-        return session
+        return session, provider
 
-    def test_the_missing_agent_is_the_problem_and_the_error_says_so(
-        self, tmp_path
-    ):
-        """`SessionError` rather than the bare StopIteration this replaced,
-        which was indistinguishable from an exhausted generator, and carrying
-        both why it stopped and the method that fixes it. That the very same
-        gameplan then runs is what proves the refusal was about the roster and
-        not about the harness — an over-broad check would reject both."""
+    def test_one_that_needs_it_is_refused_with_what_would_fix_it(self, tmp_path):
+        session, provider = self._session(tmp_path, "true", ["DONE", "Summary."])
+        session.add_agent("Alice")
         with pytest.raises(SessionError) as exc:
-            self._session(tmp_path).run()
-
-        assert "orchestrator-driven" in str(exc.value)
+            session.run()
+        assert "requires an orchestrator" in str(exc.value)
         assert "role is 'orchestrator'" in str(exc.value)
+        assert provider.calls == []
 
-        fixed = self._session(tmp_path)
-        fixed.add_agent("Mod", model="m", role="orchestrator")
+        fixed, _ = self._session(tmp_path, "true", ["DONE", "Summary."])
+        fixed.add_agent("Alice")
+        fixed.add_agent("Mod", role="orchestrator")
         assert fixed.run().turns_completed == 1
+
+    def test_one_that_does_not_is_one_agent_and_one_call(self, tmp_path):
+        """Nothing to seat, nothing to route: the file and the topic are all
+        there is, so this is the shortest program that does something."""
+        session, provider = self._session(tmp_path, "false", ["It is fixed."])
+        result = session.run()
+
+        assert [call["purpose"] for call in provider.calls] == ["turn from plan"]
+        assert "Work on the pump." in provider.calls[0]["messages"][0]["content"]
+        assert result.final_summary == "It is fixed."
+        assert result.end_reason == "rounds_complete"
 
 
 class TestDeclaredKeysReachTheOrchestrator:
@@ -2233,7 +2441,7 @@ class TestMemoryMarkers:
         ])
         channel = CaptureChannel()
         session = Session(
-            gameplan="debate",
+            gameplan=ROUTED,
             topic="Test",
             provider=provider,
             channel=channel,
@@ -2289,7 +2497,7 @@ class TestMemoryMarkers:
             "Summary.",
         ])
         session = Session(
-            gameplan="debate",
+            gameplan=ROUTED,
             topic="Test",
             provider=provider,
             channel=CaptureChannel(),
@@ -2330,7 +2538,7 @@ class TestMemoryMarkers:
             "Summary.",
         ])
         session = Session(
-            gameplan="debate",
+            gameplan=ROUTED,
             topic="Test",
             provider=provider,
             channel=CaptureChannel(),
@@ -2357,7 +2565,7 @@ class TestMemoryMarkers:
             "Summary.",
         ])
         session = Session(
-            gameplan="debate",
+            gameplan=ROUTED,
             topic="Test",
             provider=provider,
             channel=CaptureChannel(),
@@ -2393,7 +2601,7 @@ class TestMemoryMarkers:
             "Summary.",
         ])
         session = Session(
-            gameplan="debate",
+            gameplan=ROUTED,
             topic="Test",
             provider=provider,
             channel=CaptureChannel(),
@@ -2419,7 +2627,7 @@ class TestMemoryMarkers:
         session's work already spent."""
         with pytest.raises(TypeError, match="callable"):
             Session(
-                gameplan="debate",
+                gameplan=ROUTED,
                 topic="Test",
                 provider=SequenceMockProvider(responses=[]),
                 memory=str(tmp_path / "m.md"),
@@ -2442,7 +2650,7 @@ class TestMemoryMarkers:
         ])
         channel = CaptureChannel()
         session = Session(
-            gameplan="debate",
+            gameplan=ROUTED,
             topic="Test",
             provider=provider,
             channel=channel,
@@ -2489,7 +2697,7 @@ class TestMemoryMarkers:
         ])
         channel = CaptureChannel()
         session = Session(
-            gameplan="debate",
+            gameplan=ROUTED,
             topic="Test",
             provider=provider,
             channel=channel,
@@ -2532,7 +2740,7 @@ class TestMemoryTools:
 
     def _session(self, tmp_path, provider, memory, **kwargs):
         session = Session(
-            gameplan="debate",
+            gameplan=ROUTED,
             topic="Test",
             provider=provider,
             channel=CaptureChannel(),
@@ -2639,7 +2847,7 @@ class TestMemoryTools:
             "Summary.",
         ])
         session = Session(
-            gameplan="debate",
+            gameplan=ROUTED,
             topic="Test",
             provider=provider,
             channel=CaptureChannel(),
@@ -2741,7 +2949,7 @@ class TestAStoreTheCallerWrote:
             "Final summary text.",
         ])
         session = Session(
-            gameplan="debate",
+            gameplan=ROUTED,
             topic="T",
             provider=provider,
             channel=CaptureChannel(),
@@ -2810,7 +3018,7 @@ class TestAStoreTheCallerWrote:
             "Summary.",
         ])
         session = Session(
-            gameplan="debate",
+            gameplan=ROUTED,
             topic="T",
             provider=provider,
             channel=CaptureChannel(),
@@ -2913,7 +3121,7 @@ class TestTheDraftVerdictStaysPrivate:
         provider = SequenceMockProvider(responses=responses)
         channel = CaptureChannel()
         session = Session(
-            gameplan="debate", topic="T", provider=provider, channel=channel,
+            gameplan=ROUTED, topic="T", provider=provider, channel=channel,
             turn_delay_sec=0, memory=str(tmp_path / "memory.md"),
             access_policy=confined(tmp_path),
         )
@@ -2925,7 +3133,8 @@ class TestTheDraftVerdictStaysPrivate:
     RESPONSES = [
         "END_SESSION",
         "DRAFTVERDICT Alice won.",
-        "FINALVERDICT Nobody won outright.",
+        "FINALVERDICT Nobody won outright.\n\n"
+        '```json\n{"consensus": false, "summary": "Nobody won."}\n```',
     ]
 
     def test_the_draft_reaches_the_judge_and_no_other_exit(self, tmp_path):
@@ -2982,7 +3191,7 @@ class TestPersonasResolveBeforeTheRun:
 
     PERSONA = "# Persona: Sib\n\n## Persona\nA sceptic.\n"
 
-    def _session(self, tmp_path, persona, gameplan="debate"):
+    def _session(self, tmp_path, persona, gameplan=ROUTED):
         provider = SequenceMockProvider(responses=["END_SESSION", "Done."])
         session = Session(
             gameplan=gameplan, topic="T", provider=provider,
@@ -3070,7 +3279,7 @@ class TestTheRosterNamesTheCharacter:
     def _roster(self, tmp_path, persona):
         provider = SequenceMockProvider(responses=["END_SESSION", "Done."])
         session = Session(
-            gameplan="debate", topic="T", provider=provider,
+            gameplan=ROUTED, topic="T", provider=provider,
             channel=CaptureChannel(), turn_delay_sec=0,
             memory=str(tmp_path / "memory.md"),
             access_policy=confined(tmp_path),
@@ -3111,7 +3320,7 @@ class TestSessionFileIsOptOut:
         conversation content to disk that nobody asked it to keep."""
         provider = SequenceMockProvider(responses=["END_SESSION", "Summary."])
         session = Session(
-            gameplan="debate", topic="T", provider=provider,
+            gameplan=ROUTED, topic="T", provider=provider,
             channel=CaptureChannel(), turn_delay_sec=0,
             memory=str(tmp_path / "memory.md"),
             access_policy=confined(tmp_path),

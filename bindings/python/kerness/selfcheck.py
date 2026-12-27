@@ -9,6 +9,7 @@ without affecting the exit code.
 from __future__ import annotations
 
 import importlib
+import importlib.resources
 import sys
 
 # (module, label) pairs that must import for the package to be usable.
@@ -18,10 +19,13 @@ _CORE_MODULES: list[tuple[str, str]] = [
     ("kerness.jsonschema", "jsonschema"),
     ("kerness.utils", "utils"),
     ("kerness.tooling", "tooling"),
+    ("kerness._functions", "functions"),
     ("kerness.toolschema", "toolschema"),
     ("kerness.provider", "provider"),
+    ("kerness.stream", "stream"),
     ("kerness.agent", "agent"),
     ("kerness.access", "access"),
+    ("kerness.mcp", "mcp"),
     ("kerness.memory", "memory"),
     ("kerness.channel", "channel"),
     ("kerness.role_loader", "role"),
@@ -35,8 +39,6 @@ _CORE_MODULES: list[tuple[str, str]] = [
     ("kerness.sessionfile", "sessionfile"),
     ("kerness.toolkit", "toolkit"),
     ("kerness.agent_runtime", "agent-runtime"),
-    # 'kerness.skills' is the SKILL.md data directory, so the runtime is
-    # named skill_runtime to avoid shadowing it.
     ("kerness.skill_runtime", "skill-runtime"),
     ("kerness.loop", "loop"),
     ("kerness.session", "session"),
@@ -57,6 +59,17 @@ def _check_imports(failures: list[str]) -> None:
             failures.append(label)
         else:
             print(f"PASS {label}")
+
+
+def _check_types(failures: list[str]) -> None:
+    """Nothing fails without them but the type checker of whoever uses the package."""
+    package = importlib.resources.files("kerness")
+    missing = [n for n in ("py.typed", "_core.pyi") if not (package / n).is_file()]
+    if missing:
+        print(f"FAIL types: {', '.join(missing)} not in the package")
+        failures.append("types")
+    else:
+        print("PASS types")
 
 
 def _check_assets(failures: list[str]) -> None:
@@ -132,6 +145,7 @@ def main() -> int:
 
     failures: list[str] = []
     _check_imports(failures)
+    _check_types(failures)
     _check_assets(failures)
     print("-" * 52)
     _check_optional()

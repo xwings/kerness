@@ -363,6 +363,11 @@ fn a_denied_tool_call_becomes_a_tool_result_and_a_channel_notice() {
 
     let mut settings = config(&path.to_string_lossy(), "Check the disk?", orchestrator);
     settings.channel = Some(channel.clone());
+    // Something has to be allowed for `cmd` to be offered at all.
+    settings.access_policy = Some(AccessPolicy {
+        allowed_commands: vec!["df *".into()],
+        ..AccessPolicy::new()
+    });
     let mut session = Session::new(settings).expect("the gameplan loads");
     session
         .add_agent(Agent {
@@ -382,8 +387,8 @@ fn a_denied_tool_call_becomes_a_tool_result_and_a_channel_notice() {
 
     let followup = speaker.calls()[1].text();
     assert!(
-        followup.contains("Approval required"),
-        "the denial never reached the model: {followup}"
+        followup.contains("Approval required for rm -rf /. Allowed here: `df *`"),
+        "the denial never reached the model, or not with what would work: {followup}"
     );
     assert!(
         result
@@ -888,4 +893,99 @@ fn command_preflight_checks_hard_denials_and_grants_only_the_frozen_command_once
             assert!(provider.calls()[1].text().contains("approved"));
         }
     }
+}
+
+/// The default memory file is named `memory.md`, and a session pointed at
+/// another directory has to find it there. Taken from the process's directory
+/// it was outside the workspace, and setting a workspace alone refused to
+/// construct.
+#[test]
+fn a_session_pointed_elsewhere_keeps_its_own_files_there() {
+    let work = TempDir::new("elsewhere");
+    work.write("memory.md", "- the deploy is on Friday\n");
+    let provider = ScriptedProvider::new()
+        .on("orchestrator turn", &["@P0, go.", "END_SESSION"])
+        .fallback(&["Noted."])
+        .shared();
+    let mut settings = config("debate", "Ship it?", provider.clone());
+    settings.access_policy = Some(AccessPolicy {
+        workspace: Some(work.path().display().to_string()),
+        ..AccessPolicy::new()
+    });
+    settings.session_file = Some("run.json".to_string());
+    assert_eq!(settings.memory, "memory.md", "the default is on trial");
+
+    let mut session = Session::new(settings).expect("a workspace needs nothing else set");
+    assert!(session.memory().expect("read").contains("Friday"));
+    for agent in [
+        Agent::new("P0"),
+        Agent::new("P1"),
+        Agent::new("Mod").with_role("orchestrator"),
+    ] {
+        session.add_agent(agent.with_model("m")).expect("add agent");
+    }
+    session.run().expect("a scripted run cannot fail");
+    assert!(work.exists("run.json"), "the session file went elsewhere");
+    assert!(!std::path::Path::new("run.json").exists());
+    assert!(provider.calls()[0].system().contains("Friday"));
+}
+
+/// An agent that may write the whole workspace still may not write what the
+/// session keeps there. Through the memory file it would get round the memory
+/// filter, through the session file round the record of what happened, and
+/// through the harness file it would grant itself more for next time.
+#[test]
+fn a_writable_workspace_does_not_open_the_sessions_own_files() {
+    let work = TempDir::new("own-files");
+    let harness = work.write("tooled.md", TOOLED);
+    let attempts = ["memory.md", "run.json", "tooled.md", "./sub/../tooled.md"];
+    let mut replies: Vec<ProviderResponse> = attempts
+        .iter()
+        .map(|path| {
+            let arguments = json!({"path": path, "content": "mine now"});
+            ProviderResponse::text(fenced_tool_call("write_file", arguments))
+        })
+        .collect();
+    let allowed = json!({"path": "notes.md", "content": "fine"});
+    replies.push(ProviderResponse::text(fenced_tool_call(
+        "write_file",
+        allowed,
+    )));
+    replies.push(ProviderResponse::text("I tried."));
+    let speaker = ToolProvider::new(ToolDialect::Text, replies).shared();
+
+    let orchestrator = ScriptedProvider::new()
+        .on("orchestrator turn", &["@P0, try."])
+        .fallback(&["DONE"])
+        .shared();
+    let mut settings = config(&harness.to_string_lossy(), "Try it", orchestrator);
+    settings.access_policy = Some(AccessPolicy {
+        workspace: Some(work.path().display().to_string()),
+        allowed_writes: vec![".".into()],
+        ..AccessPolicy::new()
+    });
+    settings.session_file = Some("run.json".to_string());
+    let mut session = Session::new(settings).expect("the gameplan loads");
+    session
+        .add_agent(Agent {
+            provider: Some(speaker.clone()),
+            ..Agent::new("P0").with_model("m")
+        })
+        .expect("add agent");
+    session
+        .add_agent(Agent::new("Mod").with_model("m").with_role("orchestrator"))
+        .expect("the roster has no orchestrator yet");
+    session.run().expect("a refusal does not end the run");
+
+    let last = speaker.calls().last().expect("calls").text();
+    assert_eq!(
+        last.matches("the session keeps this file for itself")
+            .count(),
+        attempts.len(),
+        "{last}"
+    );
+    assert!(last.contains("Created notes.md (1 line)."), "{last}");
+    assert_eq!(work.read("tooled.md"), TOOLED);
+    assert!(!work.exists("memory.md"));
+    assert!(work.read("run.json").starts_with('{'));
 }

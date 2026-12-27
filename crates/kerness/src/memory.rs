@@ -161,6 +161,16 @@ pub trait MemoryStore: Send + Sync {
     /// place that filter is enforced, so a third-party one cannot skip it.
     fn append(&self, scope: &str, note: &str) -> Result<()>;
 
+    /// Whether *scope* is one that notes can be kept under.
+    ///
+    /// An agent whose scope is not is offered no memory tools and what it marks
+    /// for memory is dropped. Defaulted to yes: what a scope's name means is the
+    /// store's own business, the empty one included.
+    fn keeps(&self, scope: &str) -> bool {
+        let _ = scope;
+        true
+    }
+
     /// Prepare *scope*, once per scope at the top of
     /// [`Session::run`](crate::session::Session::run).
     ///
@@ -316,6 +326,12 @@ impl FileMemory {
 }
 
 impl MemoryStore for FileMemory {
+    /// A file with no name is no file, which is how a caller asks for a session
+    /// that remembers nothing.
+    fn keeps(&self, scope: &str) -> bool {
+        !scope.is_empty()
+    }
+
     fn read(&self, scope: &str) -> Result<String> {
         self.with(scope, |memory| Ok(memory.read().to_string()))
     }
@@ -338,7 +354,7 @@ impl MemoryStore for FileMemory {
     }
 
     fn path(&self, scope: &str) -> Option<PathBuf> {
-        Some(PathBuf::from(scope))
+        self.keeps(scope).then(|| PathBuf::from(scope))
     }
 }
 

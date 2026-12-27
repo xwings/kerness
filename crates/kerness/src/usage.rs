@@ -1,9 +1,11 @@
 //! Provider accounting and cooperative run budgets.
 //!
 //! Raw provider usage remains untouched. Missing measurements are `None`,
-//! including failed requests that may still have incurred a charge. The
-//! synchronous observer follows calls on the current thread only; providers
-//! that override dispatch are recorded as opaque logical operations.
+//! including failed requests that may still have incurred a charge: a reply that
+//! broke off half-way was worked on. A request the service answered with an
+//! error was not, and counts as nothing used. The synchronous observer follows
+//! calls on the current thread only; providers that override dispatch are
+//! recorded as opaque logical operations.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -378,6 +380,22 @@ impl UsageCollector {
         self.state().blocked.clone()
     }
 
+    /// Replace the limits and, where the old ones had been reached, let go of
+    /// that. What was used so far stays used and counts against the new ones.
+    pub fn set_budget(&self, budget: RunBudget) -> Result<()> {
+        budget.validate()?;
+        let mut state = self.state();
+        state.budget = budget;
+        state.blocked = None;
+        Ok(())
+    }
+
+    /// Look at the limits afresh, after a stop that had nothing to do with them
+    /// or that somebody decided to go on from.
+    pub(crate) fn unblock(&self) {
+        self.state().blocked = None;
+    }
+
     /// Check elapsed, token, and cost limits at any action boundary. Provider
     /// and tool counts are checked only for their respective action kinds.
     pub fn check_next(&self) -> Result<()> {
@@ -483,17 +501,22 @@ impl UsageCollector {
         opaque: bool,
         result: &Result<ProviderResponse>,
     ) {
+        // Turned away at the door. Counting that as unknown would let one busy
+        // moment of a service end every run that has a token or cost limit.
+        let refused = !opaque && matches!(result, Err(Error::ProviderHttp { .. }));
         let usage = match result {
+            _ if refused => NormalizedUsage::zero(),
             Ok(response) if !opaque => NormalizedUsage::from_reported(&response.usage),
             _ => NormalizedUsage::default(),
         };
         let mut state = self.state();
         state.reserved_provider_operations -= 1;
-        let cost_microusd = state
+        let priced = state
             .pricing
             .iter()
             .find(|price| price.provider == provider && price.model == model)
             .and_then(|price| price.cost_microusd(&usage));
+        let cost_microusd = if refused { Some(0) } else { priced };
         let record = ProviderUsage {
             actor: actor.to_string(),
             provider: provider.to_string(),
@@ -629,6 +652,20 @@ impl Drop for ScopeGuard {
     fn drop(&mut self) {
         ACTIVE.with(|active| active.replace(self.0.take()));
     }
+}
+
+/// Whether the run this thread works for can start no further provider call.
+///
+/// A retry loop asks before it sleeps: waiting out a backoff does not refill a
+/// budget, and a run that is being cleaned up is not going to start again.
+pub(crate) fn calls_are_over() -> bool {
+    CLEANUP.with(|state| state.get().is_some())
+        || ACTIVE.with(|active| {
+            active
+                .borrow()
+                .as_ref()
+                .is_some_and(|scope| scope.collector.blocked_reason().is_some())
+        })
 }
 
 fn observe(
@@ -1114,6 +1151,72 @@ mod tests {
             ))
             .is_err());
         assert_eq!(collector.snapshot().totals.provider_operations, 0);
+    }
+
+    #[test]
+    fn a_request_that_was_turned_away_used_nothing_and_a_reply_that_broke_off_is_unknown() {
+        let metered = RunBudget {
+            max_tokens: Some(100),
+            max_cost_microusd: Some(100),
+            mode: BudgetMode::MeasuredThreshold,
+            ..RunBudget::default()
+        };
+        let attempt = |collector: &UsageCollector, failure: Error| {
+            let failed = collector.provider_call("alice", "provider", "model", "turn", || {
+                observe_attempt("provider", "model", || Err(failure.clone()))
+            });
+            assert_eq!(failed.unwrap_err(), failure);
+        };
+
+        let collector = UsageCollector::new(metered.clone(), vec![pricing()]).unwrap();
+        attempt(&collector, Error::http(529, "https://x", "overloaded"));
+        call(&collector, "alice", "turn").expect("one busy moment does not end the run");
+        let totals = collector.snapshot().totals;
+        assert_eq!(
+            (totals.provider_operations, totals.failed_operations),
+            (2, 1)
+        );
+        assert_eq!(totals.usage.total_tokens, Some(5));
+        assert_eq!(totals.cost_microusd, Some(8));
+
+        let collector = UsageCollector::new(metered, vec![pricing()]).unwrap();
+        attempt(&collector, Error::provider("the connection broke"));
+        assert!(collector.check_next().is_err());
+        assert_eq!(
+            collector.blocked_reason(),
+            Some(BudgetExceeded::UnknownTokenUsage)
+        );
+    }
+
+    #[test]
+    fn a_larger_budget_lets_a_stopped_run_go_on_and_still_counts_what_was_used() {
+        let allow = |calls| RunBudget {
+            max_provider_operations: Some(calls),
+            ..RunBudget::default()
+        };
+        let collector = UsageCollector::new(allow(1), vec![]).unwrap();
+        call(&collector, "alice", "turn").unwrap();
+        assert!(call(&collector, "alice", "turn").is_err());
+        collector.unblock();
+        assert!(
+            call(&collector, "alice", "turn").is_err(),
+            "looking again does not make it more"
+        );
+
+        let hard = RunBudget {
+            max_tokens: Some(100),
+            ..RunBudget::default()
+        };
+        assert!(collector.set_budget(hard).is_err());
+        assert!(
+            collector.blocked_reason().is_some(),
+            "refused, so unchanged"
+        );
+
+        collector.set_budget(allow(2)).unwrap();
+        call(&collector, "alice", "turn").unwrap();
+        assert!(call(&collector, "alice", "turn").is_err());
+        assert_eq!(collector.snapshot().totals.provider_operations, 2);
     }
 
     #[test]

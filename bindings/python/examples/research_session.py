@@ -1,44 +1,40 @@
 #!/usr/bin/env python3
-"""Research mode example — orchestrator-driven investigation."""
+"""Research that keeps notes, and that can be interrupted.
 
-import os
-import sys
+Two files, for two different things. The notes are what the agents thought worth
+keeping: prose that is yours, and that the next run reads as well. The run file
+is where this run stands, saved at every step. Stop the program with Ctrl-C,
+start it again, and it goes on where it was, without paying twice for what was
+said. Delete the file to start over.
+
+    export KERNESS_MODEL=anthropic/claude-opus-5-6 ANTHROPIC_API_KEY=sk-ant-...
+    python research_session.py
+"""
 
 import kerness
 
 
 def main() -> None:
-    api_key = os.environ.get("OPENROUTER_API_KEY", "")
-    if not api_key:
-        print("Set OPENROUTER_API_KEY environment variable first.")
-        sys.exit(1)
-
     session = kerness.Session(
-        gameplan="research",
-        topic="What are the implications of quantum computing on current cryptographic standards?",
-        provider=kerness.OpenRouterProvider(api_key=api_key),
-        channel=kerness.ConsoleChannel(),
+        "research",
+        "What does quantum computing mean for the cryptography in use today?",
+        memory="research-notes.md",
+        # Off unless asked for. Without it the agents read the notes and are
+        # offered no way to add to them.
+        memory_write=True,
+        session_file="research-run.json",
     )
-
-    session.add_agent("Dr. Chen", model="openai/gpt-4o", persona="Quantum computing researcher")
-    session.add_agent("Prof. Smith", model="anthropic/claude-sonnet-4", persona="Cryptography expert")
-    session.add_agent("Dr. Patel", model="openai/gpt-4o", persona="Cybersecurity policy analyst")
-    session.add_agent("Lead Researcher", model="openai/gpt-4o", role="orchestrator")
-
-    session.add_skill("summarize")
-    session.add_skill("fact-check")
 
     result = session.run()
 
-    print("\n--- Result ---")
-    print(f"Topic: {result.topic}")
-    print(f"Turns: {result.turns_completed}")
-    if result.summary:
-        print(f"Summary: {result.summary}")
+    print("\n--- What holds ---")
+    for finding in result.fields["findings"] or []:
+        print("-", finding)
 
-    # Memory is free-form prose, and readable after the session
-    print("\n--- Memory ---")
-    print(session.memory.read() or "(empty)")
+    # Asked of the session and not of a copy from before: the agents wrote to it
+    # in the meantime, and what the session came to is in there as well.
+    print("\n--- research-notes.md ---")
+    print(session.memory.read())
 
 
 if __name__ == "__main__":

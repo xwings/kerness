@@ -19,6 +19,7 @@ use kerness::pyfmt::repr_str;
 use pyo3::prelude::*;
 
 use crate::errors::Raise;
+use crate::interrupt::Noticed;
 use crate::types::{path_to_py, pybool};
 
 // -------------------------------------------------------------- AccessRequest
@@ -128,6 +129,7 @@ impl PyConsole {
             }
             stream.call_method0("isatty")?.extract()
         })
+        .noticed()
         .unwrap_or(false)
     }
 }
@@ -151,6 +153,7 @@ impl ConsolePrompt for PyConsole {
                 .call_method1("input", (question,))?
                 .extract()
         })
+        .noticed()
         .ok()
     }
 }
@@ -176,6 +179,7 @@ impl ApprovePrompt for PyApprove {
                 .bind(py)
                 .call1((PyAccessRequest::adopt(request),))
                 .and_then(|answer| answer.is_truthy())
+                .noticed()
                 .unwrap_or(false)
         })
     }
@@ -200,6 +204,7 @@ pub fn policy_from_py(object: &Bound<'_, PyAny>) -> PyResult<AccessPolicy> {
         allowed_command_patterns: object.getattr("allowed_command_patterns")?.extract()?,
         allowed_files: path_strings(&object.getattr("allowed_files")?)?,
         allowed_dirs: path_strings(&object.getattr("allowed_dirs")?)?,
+        allowed_writes: path_strings(&object.getattr("allowed_writes")?)?,
         allowed_hosts: object.getattr("allowed_hosts")?.extract()?,
         trust_skill_bundles: object.getattr("trust_skill_bundles")?.is_truthy()?,
     })
@@ -301,6 +306,27 @@ impl PyAccessManager {
         let path = path.str()?.to_string_lossy().into_owned();
         let resolved = self.inner.check_path(action, &path, actor).raise()?;
         path_to_py(py, resolved.to_string_lossy().as_ref())
+    }
+
+    /// Validate a request to create or change a file, returning the resolved
+    /// path.
+    #[pyo3(signature = (path, actor=""))]
+    fn check_write(
+        &self,
+        py: Python<'_>,
+        path: &Bound<'_, PyAny>,
+        actor: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let path = path.str()?.to_string_lossy().into_owned();
+        let resolved = self.inner.check_write(&path, actor).raise()?;
+        path_to_py(py, resolved.to_string_lossy().as_ref())
+    }
+
+    /// Keep *path* out of reach of the write tools, whatever the policy opens.
+    fn protect(&mut self, path: &Bound<'_, PyAny>) -> PyResult<()> {
+        let path = path.str()?.to_string_lossy().into_owned();
+        self.inner.protect(std::path::Path::new(&path));
+        Ok(())
     }
 
     /// Grant read access to directories mid-session.

@@ -90,6 +90,17 @@ pub fn value_from_py(object: &Bound<'_, PyAny>) -> PyResult<Value> {
     )))
 }
 
+/// What a Python handler returned, as the text a model reads.
+///
+/// Whatever is not text yet is Python's to take apart.
+pub fn tool_text(value: &Bound<'_, PyAny>) -> PyResult<String> {
+    if let Ok(text) = value.downcast::<PyString>() {
+        return Ok(text.to_string_lossy().into_owned());
+    }
+    let functions = value.py().import("kerness._functions")?;
+    functions.call_method1("written", (value,))?.extract()
+}
+
 /// Read a `dict` as a JSON object. Non-string keys are taken as their `str()`.
 pub fn map_from_py(dict: &Bound<'_, PyDict>) -> PyResult<Map<String, Value>> {
     let mut map = Map::new();

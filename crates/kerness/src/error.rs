@@ -22,11 +22,21 @@ pub enum Error {
         status_code: u16,
         url: String,
         body: String,
+        /// How long the service asked to be left alone, when it said.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_after_sec: Option<u64>,
     },
     /// The provider could not be reached at all.
     ProviderNetwork { url: String, cause: String },
     /// The provider answered with neither content nor tool calls.
     ProviderEmpty(String),
+    /// The model declined to answer.
+    ///
+    /// Its own variant because nothing went wrong in transit: the request
+    /// arrived, was read, and was turned down, so sending it again buys the
+    /// same answer at the same price. A caller that catches this has a prompt
+    /// to change or another model to ask.
+    ProviderRefused(String),
     /// The session cannot proceed: a broken contract, limit, or configuration.
     Session(String),
     /// A gameplan file could not be read or parsed.
@@ -60,7 +70,34 @@ impl Error {
                 | Error::ProviderHttp { .. }
                 | Error::ProviderNetwork { .. }
                 | Error::ProviderEmpty(_)
+                | Error::ProviderRefused(_)
         )
+    }
+
+    /// Whether sending the same request again could end differently.
+    ///
+    /// A rejected key or a malformed request fails the same way every time, so
+    /// repeating one only delays the message its author needs. What earns a
+    /// second attempt is a service that was busy, unreachable, or answered with
+    /// something nobody could read.
+    ///
+    /// A failure from outside the provider family comes out of a host's own
+    /// provider. This list knows nothing about those, so they keep the whole
+    /// retry budget.
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Error::ProviderHttp {
+                status_code, body, ..
+            } => {
+                matches!(status_code, 408 | 409 | 425 | 429 | 500..=599)
+                    // Groq's word for "the model wrote a tool call I could not
+                    // parse". The status blames the request; what failed was
+                    // one sample, and the next one may well parse.
+                    || body.contains("tool_use_failed")
+            }
+            Error::ProviderRefused(_) => false,
+            _ => true,
+        }
     }
 
     /// Whether this is the provider refusing a request for being too long.
@@ -101,6 +138,16 @@ impl Error {
         .any(|phrase| body.contains(phrase))
     }
 
+    /// Shorthand for an [`Error::ProviderHttp`] that named no wait.
+    pub fn http(status_code: u16, url: impl Into<String>, body: impl Into<String>) -> Self {
+        Error::ProviderHttp {
+            status_code,
+            url: url.into(),
+            body: body.into(),
+            retry_after_sec: None,
+        }
+    }
+
     /// Shorthand for [`Error::Session`] over anything string-like.
     pub fn session(message: impl Into<String>) -> Self {
         Error::Session(message.into())
@@ -117,6 +164,7 @@ impl fmt::Display for Error {
         match self {
             Error::Provider(msg)
             | Error::ProviderEmpty(msg)
+            | Error::ProviderRefused(msg)
             | Error::Session(msg)
             | Error::GameplanLoad(msg)
             | Error::AccessDenied(msg)
@@ -127,6 +175,7 @@ impl fmt::Display for Error {
                 status_code,
                 url,
                 body,
+                ..
             } => write!(f, "HTTP {status_code} from {url}: {body}"),
             Error::ProviderNetwork { url, cause } => {
                 write!(f, "Network error for {url}: {cause}")
@@ -145,11 +194,11 @@ mod tests {
     use super::*;
 
     fn http(status_code: u16, body: &str) -> Error {
-        Error::ProviderHttp {
+        Error::http(
             status_code,
-            url: "https://api.example.com/v1/chat/completions".to_string(),
-            body: body.to_string(),
-        }
+            "https://api.example.com/v1/chat/completions",
+            body,
+        )
     }
 
     /// One phrase per backend, as each of them actually words it.
@@ -178,5 +227,40 @@ mod tests {
         let error = http(400, "maximum context length is 128000 tokens");
         assert!(error.is_provider());
         assert!(error.is_context_overflow());
+    }
+
+    #[test]
+    fn only_a_failure_that_could_end_differently_is_worth_repeating() {
+        for status in [408, 409, 425, 429, 500, 502, 503, 529] {
+            assert!(http(status, "busy").is_transient(), "{status}");
+        }
+        for status in [400, 401, 402, 403, 404, 413, 422] {
+            assert!(!http(status, "no").is_transient(), "{status}");
+        }
+        assert!(Error::ProviderNetwork {
+            url: "https://x".into(),
+            cause: "connection reset".into(),
+        }
+        .is_transient());
+        assert!(Error::provider("Invalid JSON response").is_transient());
+        assert!(
+            !Error::ProviderRefused("the model declined".into()).is_transient(),
+            "asking again buys the same refusal at the same price"
+        );
+        // The status says the request was wrong; the body says one sample was.
+        assert!(http(400, r#"{"error":{"code":"tool_use_failed"}}"#).is_transient());
+        // A host's own provider may know better than this list.
+        assert!(Error::session("a host failure").is_transient());
+    }
+
+    #[test]
+    fn a_snapshot_written_before_the_wait_was_recorded_still_reads() {
+        let saved = serde_json::json!({
+            "ProviderHttp": {"status_code": 429, "url": "https://x", "body": "slow down"}
+        });
+        assert_eq!(
+            serde_json::from_value::<Error>(saved).expect("the field has a default"),
+            Error::http(429, "https://x", "slow down")
+        );
     }
 }

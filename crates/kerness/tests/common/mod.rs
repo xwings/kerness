@@ -14,9 +14,13 @@
 // depends on.
 #![allow(dead_code)]
 
+pub mod mcp;
+pub mod server;
+
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -28,6 +32,7 @@ use kerness::channel::Channel;
 use kerness::error::Result;
 use kerness::provider::{Provider, ProviderBase, ProviderResponse, ReasoningEffort};
 use kerness::session::SessionConfig;
+use kerness::stream::{self, Delta};
 use kerness::tooling::{ToolCall, ToolSpec};
 use kerness::toolschema::ToolDialect;
 
@@ -101,6 +106,7 @@ pub struct ScriptedProvider {
     /// Purpose substring in declaration order, so an earlier `on` wins.
     scripts: Vec<(String, Vec<String>)>,
     fallback: Vec<String>,
+    streaming: bool,
     cursors: Mutex<HashMap<String, usize>>,
     calls: Mutex<Vec<Call>>,
 }
@@ -115,6 +121,7 @@ impl ScriptedProvider {
             dialect: ToolDialect::Text,
             scripts: Vec::new(),
             fallback: Vec::new(),
+            streaming: false,
             cursors: Mutex::new(HashMap::new()),
             calls: Mutex::new(Vec::new()),
         }
@@ -142,6 +149,13 @@ impl ScriptedProvider {
 
     pub fn speaking(mut self, dialect: ToolDialect) -> Self {
         self.dialect = dialect;
+        self
+    }
+
+    /// Write each reply out a few characters at a time to whoever listens, as a
+    /// service that streams does.
+    pub fn streaming(mut self) -> Self {
+        self.streaming = true;
         self
     }
 
@@ -209,6 +223,13 @@ impl Default for ScriptedProvider {
     }
 }
 
+/// Hand *reply* to the listener in pieces that respect nothing about it.
+pub fn write_out(reply: &str) {
+    for piece in reply.chars().collect::<Vec<_>>().chunks(3) {
+        stream::emit(Delta::Text(piece.iter().collect()));
+    }
+}
+
 /// Read one entry and advance, holding on the last so a sequence never runs dry.
 fn take(cursors: &mut HashMap<String, usize>, key: &str, replies: &[String]) -> String {
     let cursor = cursors.entry(key.to_string()).or_insert(0);
@@ -260,7 +281,11 @@ impl Provider for ScriptedProvider {
         effort: ReasoningEffort,
     ) -> Result<ProviderResponse> {
         self.record(model, messages, purpose, tools, effort);
-        Ok(ProviderResponse::text(self.reply_for(purpose)))
+        let reply = self.reply_for(purpose);
+        if self.streaming {
+            write_out(&reply);
+        }
+        Ok(ProviderResponse::text(reply))
     }
 }
 
@@ -519,6 +544,10 @@ pub fn confine(settings: &mut SessionConfig, temp: &TempDir) {
     settings.memory = temp.str_join("memory.md");
 }
 
+/// A debate whose every turn an orchestrator calls for. The bundled one calls on
+/// its participants itself, so what routing does is tested on this one.
+pub const ROUTED: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/debate.md");
+
 /// A session configuration that runs at full speed and writes nothing.
 ///
 /// `turn_delay` is the one field every test must override: the default second
@@ -531,4 +560,26 @@ pub fn config(gameplan: &str, topic: &str, provider: Arc<dyn Provider>) -> Sessi
         turn_delay: Duration::ZERO,
         ..Default::default()
     }
+}
+
+/// The `kerness` command with *args*, as [`started`] in *temp*.
+pub fn kerness(temp: &TempDir, server: &server::Server, args: &[&str]) -> Command {
+    let mut command = started(Path::new(env!("CARGO_BIN_EXE_kerness")), temp, server);
+    command.args(args);
+    command
+}
+
+/// *program*, started in *temp* with nothing of the environment these tests run
+/// in: a key somebody has set would be used. *server* is the API of the only
+/// model there is.
+pub fn started(program: &Path, temp: &TempDir, server: &server::Server) -> Command {
+    let mut command = Command::new(program);
+    command
+        .current_dir(temp.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("KERNESS_MODEL", "custom/mock-1")
+        .env("KERNESS_BASE_URL", server.url("/v1"))
+        .stdin(Stdio::null());
+    command
 }

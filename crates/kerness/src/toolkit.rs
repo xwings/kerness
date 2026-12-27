@@ -4,14 +4,63 @@
 //! [`ToolResult`] with `is_error` set. The runtime feeds it back to the model
 //! so it can correct the call.
 //!
-//! The handler is the only path: `cmd`, `read_file`, and `list_dir` get no
-//! branches beside their registered handlers, and argument checking is
-//! [`validate_arguments`], which reads the same schema the model was shown.
+//! The handler is the only path: the built-in tools get no branches beside
+//! their registered handlers, and argument checking is [`validate_arguments`],
+//! which reads the same schema the model was shown.
 
 use std::sync::Arc;
 
 use crate::jsonschema::validate_arguments;
 use crate::tooling::{ToolCall, ToolSpec, INVALID_CALL};
+
+/// Characters of one result that reach a model, at most.
+///
+/// A handler that answers with a megabyte would otherwise push everything else
+/// out of the window it is meant to inform.
+pub const MAX_RESULT_CHARS: usize = 50_000;
+
+/// What a model reads for a tool that had nothing to say, so that it does not
+/// take it for one whose answer was lost.
+pub const NO_OUTPUT: &str = "(no output)";
+
+/// How the note ends that stands where part of a result was.
+const LEFT_OUT: &str = " characters left out here. Ask for less at a time.]";
+
+/// Cut *text* down to about *limit* characters, saying how much is missing.
+///
+/// The middle goes, because the ends say the most: the first error a compiler
+/// reported, the summary a test run closed with.
+pub fn clip(text: String, limit: usize) -> String {
+    let total = text.chars().count();
+    // The note takes room too, so a little more than *limit* is let through.
+    if total <= limit + LEFT_OUT.len() + 10 {
+        return text;
+    }
+    let at = |index: usize| {
+        text.char_indices()
+            .nth(index)
+            .map_or(text.len(), |(at, _)| at)
+    };
+    // Cut between lines where one ends near by.
+    let head = &text[..at(limit / 2)];
+    let head = match head.rfind('\n') {
+        Some(end) if end > head.len() / 2 => &head[..end],
+        _ => head,
+    };
+    let tail = &text[at(total - limit / 2)..];
+    let tail = match tail.find('\n') {
+        Some(start) if start < tail.len() / 2 => &tail[start + 1..],
+        _ => tail,
+    };
+    let middle = &text[head.len()..text.len() - tail.len()];
+    // What was cut out before is missing as well, and its note goes with this.
+    let before = |line: &str| {
+        let count = line.strip_prefix('[')?.strip_suffix(LEFT_OUT)?;
+        count.parse::<usize>().ok()
+    };
+    let left_out = middle.chars().count() + middle.lines().filter_map(before).sum::<usize>();
+    format!("{head}\n[{left_out}{LEFT_OUT}\n{tail}")
+}
 
 /// The outcome of one tool call.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -65,6 +114,9 @@ impl ToolDispatcher {
     /// call succeeded.
     pub fn execute(&self, call: &ToolCall, actor: &str) -> ToolResult {
         if call.name == INVALID_CALL {
+            if let Some(message) = call.arguments.get("message") {
+                return ToolResult::error(&call.name, crate::pyfmt::str(message));
+            }
             let error = call
                 .arguments
                 .get("error")
@@ -90,10 +142,12 @@ impl ToolDispatcher {
         }
 
         let actor = if spec.takes_actor { actor } else { "" };
-        match spec.handler.call(&call.arguments, actor) {
+        let mut result = match spec.handler.call(&call.arguments, actor) {
             Ok(content) => ToolResult::ok(&call.name, content),
             Err(err) => ToolResult::error(&call.name, format!("{}: {err}", call.name)),
-        }
+        };
+        result.content = clip(result.content, MAX_RESULT_CHARS);
+        result
     }
 }
 
@@ -139,6 +193,34 @@ mod tests {
         let result = dispatcher(vec![spec_named("ping")])
             .execute(&ToolCall::new("ping", Arguments::new()), "");
         assert_eq!(result, ToolResult::ok("ping", "pong".into()));
+    }
+
+    #[test]
+    fn a_long_result_keeps_its_two_ends_and_says_what_it_lost() {
+        let lines: Vec<String> = (0..5_000).map(|n| format!("line {n}")).collect();
+        let clipped = clip(lines.join("\n"), 1_000);
+        assert!(clipped.len() < 1_100, "{} bytes", clipped.len());
+        assert!(clipped.starts_with("line 0\nline 1\n"));
+        assert!(clipped.ends_with("\nline 4998\nline 4999"));
+        assert!(clipped.contains("characters left out here"));
+        assert!(
+            clipped.lines().all(|line| line.starts_with(['l', '['])),
+            "no line is cut in two"
+        );
+        // One long line has nowhere better to be cut, and multi-byte text has
+        // places where it cannot be.
+        let clipped = clip("ä".repeat(5_000), 100);
+        assert_eq!(clipped.matches('ä').count(), 100);
+        assert_eq!(clip("short".to_string(), 100), "short");
+        let clipped = clip("x".repeat(500), 100);
+        assert_eq!(clip(clipped.clone(), 100), clipped, "nothing to be gained");
+
+        // Cut a second time, it still says how much of the whole is missing.
+        let twice = clip(clip("x".repeat(9_000), 2_000), 200);
+        assert_eq!(twice.matches("left out here").count(), 1, "{twice}");
+        let missing = twice.split(['[', ' ']).find_map(|word| word.parse().ok());
+        let missing: usize = missing.expect("a number");
+        assert!((8_800..8_900).contains(&missing), "{missing}");
     }
 
     #[test]

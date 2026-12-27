@@ -7,6 +7,7 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 
 use crate::error::{Error, Result};
+use crate::harness::MemberSpec;
 use crate::persona::{format_persona_for_prompt, load_persona};
 use crate::provider::{Provider, ReasoningEffort};
 use crate::pyfmt;
@@ -77,6 +78,26 @@ pub struct Agent {
     /// [`AccessPolicy::agent_workspaces`](crate::access::AccessPolicy::agent_workspaces).
     /// `None` leaves the agent held to the session's.
     pub workspace: Option<String>,
+}
+
+/// The agent a harness file describes, ready for
+/// [`Session::add_agent`](crate::session::Session::add_agent).
+impl From<&MemberSpec> for Agent {
+    fn from(member: &MemberSpec) -> Self {
+        Agent {
+            model: member.model.clone(),
+            reasoning_effort: member.reasoning_effort,
+            persona: member.persona.clone(),
+            role: member.role.clone(),
+            language: member.language.clone(),
+            system_prompt: member.system_prompt.clone(),
+            skills: member.skills.clone(),
+            tools: member.tools.clone(),
+            memory: member.memory.clone(),
+            workspace: member.workspace.clone(),
+            ..Agent::new(&member.name)
+        }
+    }
 }
 
 impl Agent {

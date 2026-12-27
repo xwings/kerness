@@ -4,7 +4,8 @@ build-backend = "maturin"
 
 [project]
 name = "kerness"
-description = "Kernel for harness — the framework multi-agent AI harnesses are built on"
+description = "Agent harnesses as Markdown files: one file says who works on a task, in what order, with what tools, and what comes out"
+keywords = ["agents", "llm", "harness", "multi-agent", "mcp", "orchestration"]
 # Symlinks to the repository root. `readme` and `license-files` resolve against
 # this directory and reject a `..` path, so without them the wheel ships no
 # licence text and no long description — and says nothing about it.
@@ -17,6 +18,7 @@ requires-python = ">=3.10"
 dynamic = ["version"]
 classifiers = [
     "Development Status :: 3 - Alpha",
+    "Environment :: Console",
     "Intended Audience :: Developers",
     "Programming Language :: Rust",
     "Programming Language :: Python :: 3.10",
@@ -28,17 +30,23 @@ classifiers = [
     # the access boundary assumes POSIX paths.
     "Operating System :: POSIX :: Linux",
     "Operating System :: MacOS",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Topic :: Software Development :: Libraries :: Application Frameworks",
+    "Typing :: Typed",
 ]
 
 [project.optional-dependencies]
 structured = ["pydantic>=2,<3"]
 dev = ["pytest>=7.0", "pydantic>=2,<3"]
 
+[project.scripts]
+kerness = "kerness.__main__:main"
+
 [project.urls]
 Homepage = "https://github.com/xwings/kerness"
 Repository = "https://github.com/xwings/kerness"
-Documentation = "https://github.com/xwings/kerness/blob/main/ARCHITECTURE.md"
+Documentation = "https://github.com/xwings/kerness/tree/main/docs"
+Changelog = "https://github.com/xwings/kerness/blob/main/CHANGELOG.md"
 Issues = "https://github.com/xwings/kerness/issues"
 
 [tool.ruff]
@@ -52,7 +60,7 @@ target-version = "py310"
 select = ["E4", "E7", "E9", "F"]
 
 [tool.ruff.lint.per-file-ignores]
-# `bootstrap` hands the extension the three things it cannot declare itself,
+# `bootstrap` hands the extension the two things it cannot declare itself,
 # and must run before any shim imports a name from it. Every import below that
 # call is late by construction.
 "kerness/__init__.py" = ["E402"]
@@ -66,10 +74,4 @@ features = ["pyo3/extension-module"]
 # tree has lying around — cpython-313 `.pyc` files inside a wheel tagged for
 # abi3 3.10 and up.
 exclude = [{ path = "kerness/__pycache__/**", format = ["sdist", "wheel"] }]
-include = [
-    { path = "LICENSE", format = "sdist" },
-    { path = "kerness/gameplans/*.md", format = "sdist" },
-    { path = "kerness/roles/*.md", format = "sdist" },
-    { path = "kerness/personas/*.md", format = "sdist" },
-    { path = "kerness/skills/*/SKILL.md", format = "sdist" },
-]
+include = [{ path = "LICENSE", format = "sdist" }]

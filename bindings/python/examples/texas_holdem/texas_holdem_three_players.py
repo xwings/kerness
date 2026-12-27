@@ -1,166 +1,112 @@
 #!/usr/bin/env python3
-"""Texas Hold'em example — 3 players with distinct personalities."""
+"""Texas Hold'em, played by three models and dealt by a program.
+
+Two things that a prompt cannot promise are done in code here. The cards are
+dealt fairly, and nobody sees anybody else's: `my_cards` is told who asks. The
+rest, from the table talk to the referee, is in the harness file next to this one.
+
+    export KERNESS_MODEL=anthropic/claude-opus-5-6 ANTHROPIC_API_KEY=sk-ant-...
+    python texas_holdem_three_players.py
+"""
 
 import json
-import os
-import re
-import sys
+import random
+from collections import Counter
+from itertools import combinations
 from pathlib import Path
 
 import kerness
 
-#: Every asset this example loads sits beside it. Resolving from ``__file__``
-#: rather than the working directory is what lets it run from anywhere: a
-#: cwd-relative path works only from the repository root, and a persona that
-#: fails to resolve is a hard error rather than a silently plainer agent.
-HERE = Path(__file__).resolve().parent
+RANKS = "23456789TJQKA"
+SUITS = "♠♥♦♣"
+BEATS = [
+    "high card", "a pair", "two pairs", "three of a kind", "a straight",
+    "a flush", "a full house", "four of a kind", "a straight flush",
+]
 
 
-class RecordingChannel(kerness.ConsoleChannel):
-    def __init__(self) -> None:
-        super().__init__()
-        self.events: list[dict[str, str]] = []
-
-    def send(self, sender: str, content: str) -> None:
-        self.events.append({"sender": sender, "content": content})
-        super().send(sender, content)
-
-    def send_system(self, content: str) -> None:
-        self.events.append({"sender": "system", "content": content})
-        super().send_system(content)
-
-
-def _parse_stacks(line: str) -> dict[str, int]:
-    # Expected format: "Stacks: Alice=1000, Bob=950, Carol=1050"
-    _, _, rest = line.partition(":")
-    stacks: dict[str, int] = {}
-    for part in rest.split(","):
-        part = part.strip()
-        if not part:
-            continue
-        name, _, amt = part.partition("=")
-        name = name.strip()
-        amt = amt.strip()
-        if name and amt.isdigit():
-            stacks[name] = int(amt)
-    return stacks
+def strength(five: tuple[str, ...]) -> tuple[int, list[int]]:
+    """What a hand of five is worth, as something that compares."""
+    ranks = sorted((RANKS.index(card[0]) for card in five), reverse=True)
+    if ranks == [12, 3, 2, 1, 0]:
+        ranks = [3, 2, 1, 0, -1]  # The ace counts as one.
+    flush = len({card[1] for card in five}) == 1
+    straight = ranks == list(range(ranks[0], ranks[0] - 5, -1))
+    groups = sorted(((count, rank) for rank, count in Counter(ranks).items()), reverse=True)
+    shape = [count for count, _ in groups]
+    if straight and flush:
+        value = 8
+    elif flush:
+        value = 5
+    elif straight:
+        value = 4
+    else:
+        value = {(4, 1): 7, (3, 2): 6, (3, 1): 3, (2, 2): 2, (2, 1): 1}.get(tuple(shape[:2]), 0)
+    return value, [rank for _, rank in groups]
 
 
-def build_hand_log(events: list[dict[str, str]]) -> list[dict[str, object]]:
-    hand_logs: list[dict[str, object]] = []
-    current: dict[str, object] | None = None
-    for ev in events:
-        content = ev["content"]
-        if "HAND " in content and " START" in content:
-            match = re.search(r"HAND\s+(\d+)\s+START", content)
-            if match:
-                hand_no = int(match.group(1))
-                funds: dict[str, int] = {}
-                for line in content.splitlines():
-                    if line.startswith("Stacks"):
-                        funds = _parse_stacks(line)
-                        break
-                current = {
-                    "round": hand_no,
-                    "funds": funds,
-                    "process": [],
-                    "result": {},
-                }
-                hand_logs.append(current)
-            continue
-        if current is None:
-            continue
-        current["process"].append({
-            "sender": ev["sender"],
-            "content": content,
-        })
-        if "HAND " in content and " END" in content:
-            for line in content.splitlines():
-                if line.startswith("Stacks"):
-                    current["result"] = _parse_stacks(line)
-                    break
-            current = None
-    return hand_logs
+class Table:
+    """The cards of a game, which nobody but this program knows."""
 
+    def __init__(self, players: list[str]) -> None:
+        self.players = players
+        self.deck: list[str] = []
+        self.board: list[str] = []
+        self.cards: dict[str, list[str]] = {}
 
-def _extract_final_json(events: list[dict[str, str]]) -> list[dict[str, object]] | None:
-    # Dealer should emit: "FINAL_JSON: <json>"
-    for ev in reversed(events):
-        if ev["sender"] != "Dealer":
-            continue
-        content = ev["content"]
-        if "FINAL_JSON:" not in content:
-            continue
-        _, _, payload = content.partition("FINAL_JSON:")
-        payload = payload.strip()
-        if not payload:
-            continue
-        try:
-            return json.loads(payload)
-        except json.JSONDecodeError:
-            return None
-    return None
+    def new_hand(self) -> str:
+        """Shuffle, and deal two cards to everybody. Only their owners see them."""
+        self.deck = [rank + suit for rank in RANKS for suit in SUITS]
+        random.shuffle(self.deck)
+        self.board = []
+        self.cards = {name: [self.deck.pop(), self.deck.pop()] for name in self.players}
+        return "Everybody has two cards."
+
+    def my_cards(self, context: kerness.ToolContext) -> dict[str, list[str]]:
+        """Look at your own two cards, and at those on the table."""
+        return {"yours": self.cards.get(context.actor, []), "table": self.board}
+
+    def next_cards(self) -> list[str]:
+        """Turn over the flop, then the turn, then the river. Gives all that are open."""
+        if not self.cards or len(self.board) == 5:
+            raise ValueError("There is nothing to turn over. Start with new_hand.")
+        self.board += [self.deck.pop() for _ in range(1 if self.board else 3)]
+        return self.board
+
+    def showdown(self, players: list[str]) -> dict[str, object]:
+        """Show the cards of the players who are still in, and say whose hand is best.
+
+        Args:
+            players: The names of all who have not folded.
+        """
+        strangers = [name for name in players if name not in self.cards]
+        if strangers or not players:
+            raise ValueError(f"In this hand are {', '.join(self.cards) or 'no players yet'}.")
+        if len(self.board) < 5:
+            raise ValueError("Turn over all five cards first, with next_cards.")
+        best = {
+            name: max(strength(five) for five in combinations(self.cards[name] + self.board, 5))
+            for name in players
+        }
+        top = max(best.values())
+        return {
+            "cards": {name: self.cards[name] for name in players},
+            "hands": {name: BEATS[value] for name, (value, _) in best.items()},
+            "winners": [name for name in players if best[name] == top],
+        }
 
 
 def main() -> None:
-    api_key = os.environ.get("OPENAI_API_KEY", "")
-    if not api_key:
-        print("Set OPENAI_API_KEY environment variable first.")
-        sys.exit(1)
-
-    channel = RecordingChannel()
-    session = kerness.Session(
-        gameplan=str(HERE / "gameplan" / "texas_holdem.md"),
-        topic=(
-            "三人德州扑克多轮牌局，请一直模拟到决出最终胜者（所有筹码集中到一人），"
-            "或最多进行20手牌后结束。Dealer 必须在每个下注回合逐一询问每位成员的"
-            "决策意见（@Name），不能跳过。"
-        ),
-        provider=kerness.OpenAIProvider(api_key=api_key),
-        channel=channel,
-        max_rounds=20,
-        max_turns=200,
-        system_prompt=(
-            "You are a poker player in a simulated Texas Hold'em hand. "
-            "Follow the dealer's instructions. Reply with one action and amount "
-            "if needed, plus a brief rationale."
-        ),
-    )
-
-    session.add_agent(
-        "Leo",
-        model="gpt-5.2",
-        persona=str(HERE / "personas" / "aggressive_bluffer.md"),
-    )
-    session.add_agent(
-        "Mina",
-        model="gpt-4o",
-        persona=str(HERE / "personas" / "tight_conservative.md"),
-    )
-    session.add_agent(
-        "Kai",
-        model="gpt-5.1",
-        persona=str(HERE / "personas" / "analytic_pro.md"),
-    )
-    session.add_agent(
-        "Dealer",
-        model="gpt-5.1",
-        role="orchestrator",
-        persona="Professional poker dealer and fair referee",
-    )
+    session = kerness.Session(str(Path(__file__).with_name("texas_holdem.md")), memory=None)
+    table = Table([agent.name for agent in session.team if agent.role != "orchestrator"])
+    for tool in (table.new_hand, table.my_cards, table.next_cards, table.showdown):
+        session.tool(tool)
 
     result = session.run()
 
     print("\n--- Result ---")
-    print(f"Topic: {result.topic}")
-    print(f"Turns: {result.turns_completed}")
-    if result.summary:
-        print(f"Summary: {result.summary}")
-    hand_logs = _extract_final_json(channel.events)
-    if hand_logs is None:
-        hand_logs = build_hand_log(channel.events)
-    print("\n--- JSON ---")
-    print(json.dumps(hand_logs, ensure_ascii=False, indent=2))
+    print("Winner:", result.fields["winner"])
+    print(json.dumps(result.fields["hands"], ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":

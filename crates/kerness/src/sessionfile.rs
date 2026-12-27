@@ -101,8 +101,8 @@ pub fn check_identity(saved: &Map<String, Value>, current: &Map<String, Value>) 
         }
         return Err(Error::Session(format!(
             "Session file was written for a different run: {name} was {}, this \
-             session has {}. Delete the file to start fresh, or pass a \
-             different session_file path.",
+             session has {}. Delete the file to start fresh, or use \
+             another one.",
             pyfmt::repr(was),
             pyfmt::repr(now)
         )));
@@ -189,7 +189,7 @@ pub fn load_snapshot(path: &Path) -> Result<Option<SessionSnapshot>> {
     let payload: Value = serde_json::from_str(&text).map_err(|err| {
         Error::Session(format!(
             "Session file {} is not valid JSON: {err}. Delete it to start \
-             fresh, or pass a different session_file path.",
+             fresh, or use another one.",
             path.display()
         ))
     })?;
@@ -205,7 +205,7 @@ pub fn load_snapshot(path: &Path) -> Result<Option<SessionSnapshot>> {
         return Err(Error::Session(format!(
             "Session file {} has schema version {}; this build of kerness \
              writes version {SCHEMA_VERSION} and reads versions 1 and {SCHEMA_VERSION}. Delete it to start \
-             fresh, or pass a different session_file path.",
+             fresh, or use another one.",
             path.display(),
             pyfmt::repr(version)
         )));
@@ -248,7 +248,7 @@ fn sync_parent(_path: &Path) -> std::io::Result<()> {
 fn validate_payload(payload: &Map<String, Value>, path: &Path) -> Result<()> {
     let invalid = |field: &str| {
         Error::session(format!(
-        "Session file {} has an invalid or missing {field}. Delete it to start fresh, or pass a different session_file path.",
+        "Session file {} has an invalid or missing {field}. Delete it to start fresh, or use another one.",
         path.display()
     ))
     };
@@ -327,6 +327,7 @@ fn validate_payload(payload: &Map<String, Value>, path: &Path) -> Result<()> {
             "runtime" | "scheduler" => {
                 payload["version"].as_i64() == Some(SCHEMA_VERSION) && value.is_object()
             }
+            "last_said" => payload["version"].as_i64() == Some(SCHEMA_VERSION) && value.is_array(),
             _ => false,
         };
         if !valid {
@@ -512,6 +513,7 @@ mod tests {
             ("loop", json!({"turn_count": "1"})),
             ("loop", json!({"phases": {"pending": [1]}})),
             ("loop", json!({"phases": {"index": -1}})),
+            ("loop", json!({"last_said": "the end"})),
             ("loop", json!({"runtime": []})),
             ("loop", json!({"extra": true})),
             ("compactions", json!(-1)),

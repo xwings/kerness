@@ -113,10 +113,6 @@ impl Channel for Watching {
     fn send_system(&self, _message: &str) -> kerness::Result<()> {
         Ok(())
     }
-
-    fn type_name(&self) -> String {
-        "Watching".to_string()
-    }
 }
 
 /// The file is rewritten as each turn is recorded, not once at the end — which
@@ -360,6 +356,55 @@ fn a_file_that_is_not_a_snapshot_is_refused_with_a_reason() {
         let message = refusal(session.run());
         assert!(message.contains(expected), "{contents}: {message}");
     }
+}
+
+/// Ann's turn is still open in it, and she has looked something up already.
+const BEFORE: &str = include_str!("fixtures/run-0.1.2.json");
+
+#[test]
+fn a_run_that_version_0_1_2_left_open_can_be_gone_on_with() {
+    let temp = TempDir::new("resume-before");
+    temp.write("open.json", BEFORE);
+    let path = temp.write(
+        "work.md",
+        "---\nname: work\nagents:\n  participants: {min: 1}\nloop:\n  max_rounds: 1\n---\n\n\
+         Find out about the tide.\n",
+    );
+    let service = ScriptedProvider::new()
+        .on("turn from Ann", &["It is high at noon."])
+        .fallback(&["END_SESSION"])
+        .shared();
+    let start = |adapt| {
+        let mut settings = config(&path.to_string_lossy(), "The tide", service.clone());
+        settings.session_file = Some(temp.str_join("open.json"));
+        confine(&mut settings, &temp);
+        let mut session = Session::new(settings).expect("the gameplan loads");
+        for agent in [
+            Agent::new("Ann"),
+            Agent::new("Mod").with_role("orchestrator"),
+        ] {
+            session.add_agent(agent.with_model("m")).expect("add agent");
+        }
+        session.start(kerness::RunOptions {
+            adapt,
+            ..Default::default()
+        })
+    };
+
+    let message = refusal(start(false));
+    assert!(message.contains("set the adapt option"), "{message}");
+    let done = start(true).expect("taken up").run().expect("finished");
+    let said = done
+        .result
+        .history
+        .iter()
+        .filter(|m| m.msg_type != "system");
+    let said: Vec<&str> = said.map(|m| m.content.as_str()).collect();
+    assert_eq!(said[..2], ["@Ann, look it up.", "It is high at noon."]);
+    // Her turn starts over, but not from nothing.
+    let asked = service.last_call_for("turn from Ann").expect("her turn");
+    let asked = serde_json::to_string(&asked.messages).expect("json");
+    assert!(asked.contains("look") && asked.contains("tide"), "{asked}");
 }
 
 const HOST_RESUME: &str = r#"---

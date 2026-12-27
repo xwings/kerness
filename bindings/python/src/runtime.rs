@@ -30,6 +30,7 @@ use serde_json::{Map, Value};
 
 use crate::convert::{chat_to_py, map_from_py, map_to_py, value_to_py};
 use crate::errors::{Catch, Raise};
+use crate::interrupt::{within, Noticed};
 use crate::provider::bind_provider;
 use crate::types::{
     messages_from_py, messages_to_py, PyAgent, PyLoopSpec, PyMessage, PyResultField, PyToolCall,
@@ -106,9 +107,14 @@ impl PyConversation {
         self.inner.note(content);
     }
 
-    /// The chat messages the model is shown.
-    fn render<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        chat_to_py(py, &self.inner.render())
+    /// The chat messages *viewer* is shown.
+    ///
+    /// The viewer's own turns carry the ``assistant`` role, as it wrote them.
+    /// Anybody else's arrive in the ``user`` role under a ``[Speaker]`` prefix,
+    /// and with no viewer named that is every turn an agent took.
+    #[pyo3(signature = (viewer=""))]
+    fn render<'py>(&self, py: Python<'py>, viewer: &str) -> PyResult<Bound<'py, PyList>> {
+        chat_to_py(py, &self.inner.render(viewer))
     }
 
     /// The turns, in order.
@@ -177,6 +183,7 @@ impl PyToolDispatcher {
                     .bind(py)
                     .call0()
                     .and_then(|found| specs_from(&found))
+                    .noticed()
                     .unwrap_or_default()
             })
         });
@@ -187,8 +194,9 @@ impl PyToolDispatcher {
 
     /// Run one tool call and describe what happened.
     #[pyo3(signature = (call, actor=""))]
-    fn execute(&self, call: PyRef<'_, PyToolCall>, actor: &str) -> PyToolResult {
-        PyToolResult::adopt(self.inner.execute(&call.inner, actor))
+    fn execute(&self, call: PyRef<'_, PyToolCall>, actor: &str) -> PyResult<PyToolResult> {
+        let result = within(|| self.inner.execute(&call.inner, actor))?;
+        Ok(PyToolResult::adopt(result))
     }
 }
 
@@ -509,8 +517,9 @@ impl PyAgentRunner {
             });
         }
 
-        let text = runner.run(&history, purpose, instruction);
+        let text = within(|| runner.run(&history, purpose, instruction));
         drop(runner);
+        let text = text?;
         unpark(parked)?;
         text.raise()
     }
@@ -641,7 +650,8 @@ impl LoopHost for PyHost<'_> {
         // Optional on the Python side, and a failure here is not the run's
         // problem: the position is an aid to resuming, not part of the turn.
         let _ = map_to_py(self.py, &snapshot)
-            .and_then(|snapshot| self.host.call_method1("record_position", (snapshot,)));
+            .and_then(|snapshot| self.host.call_method1("record_position", (snapshot,)))
+            .noticed();
     }
 }
 
@@ -699,7 +709,7 @@ impl PyOrchestratorLoop {
         let host = self.host.bind(py);
         let mut host = PyHost { py, host };
         Ok(PyLoopState {
-            inner: self.inner.run(&mut host).raise()?,
+            inner: within(|| self.inner.run(&mut host))?.raise()?,
         })
     }
 

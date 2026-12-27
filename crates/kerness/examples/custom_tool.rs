@@ -1,117 +1,67 @@
-//! Giving agents a tool the framework did not write.
+//! Giving agents a tool of your own.
 //!
-//! A tool is a name, a description, a JSON Schema, and a handler. The schema is
-//! the contract: arguments are validated against it before the handler is
-//! called, so a handler receives what it asked for or is not called at all.
+//! A tool is a name, a description, a JSON Schema and a function. The schema is
+//! the contract: arguments are held against it before the function is called, so
+//! it gets what it asked for or is not called at all.
 //!
-//! Two things worth noticing in the handler below:
+//! Two things worth noticing in the function below:
 //!
-//! - It returns `Result`, and an `Err` is *not* a failed run. The dispatcher
-//!   turns it into a tool result the model reads and can work around, exactly
-//!   like a successful one.
-//! - It takes an `actor` — the agent that made the call. A tool that touches
-//!   anything per-agent needs it, and a tool that logs wants it.
+//! - It returns `Result`, and an `Err` does not end the run. The model reads what
+//!   went wrong, and can try something else.
+//! - It is told who asks. A tool that keeps anything apart per agent needs it,
+//!   and one that logs wants it.
 //!
-//! The dialect is not the caller's problem. An OpenAI-backed agent gets native
-//! `tool_calls`; a text-only backend gets the same spec rendered into its
-//! prompt and its fenced reply parsed back out.
+//! How a tool is put to a model is not your problem. One that takes tools gets
+//! the provider's own kind, and one that only knows text gets the same
+//! description in its prompt, and has its answer read for calls.
 //!
 //! ```sh
-//! OPENAI_API_KEY=sk-... cargo run -p kerness --example custom_tool
+//! export KERNESS_MODEL=anthropic/claude-opus-5-6 ANTHROPIC_API_KEY=sk-ant-...
+//! cargo run -p kerness --example custom_tool
 //! ```
 
 use std::sync::Arc;
 
-use kerness::agent::Agent;
-use kerness::channel::ConsoleChannel;
 use kerness::error::{Error, Result};
-use kerness::provider::{OpenAiConfig, OpenAiProvider};
 use kerness::session::{Session, SessionConfig};
 use kerness::tooling::Arguments;
-use serde_json::{json, Value};
+use serde_json::json;
 
 /// The prices this example knows. A real one would ask a service.
 const PRICES: [(&str, f64); 3] = [("KER", 41.20), ("ACME", 7.05), ("NRTH", 118.75)];
 
-/// Look up one ticker's last price.
+/// Look up what one share was last traded at.
 fn quote(arguments: &Arguments, actor: &str) -> Result<String> {
-    // Present and a string, because the schema said `required` and `string`.
-    let ticker = arguments
-        .get("ticker")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_uppercase();
-
-    let Some((_, price)) = PRICES.iter().find(|(name, _)| *name == ticker) else {
-        // The model reads this and tries something else. The run continues.
-        let known: Vec<&str> = PRICES.iter().map(|(name, _)| *name).collect();
-        return Err(Error::Value(format!(
-            "No quote for '{ticker}'. Known tickers: {}",
-            known.join(", ")
-        )));
-    };
-
-    println!("[tool] {actor} asked for {ticker}");
-    Ok(format!("{ticker} last traded at {price:.2}"))
-}
-
-fn quote_schema() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "ticker": {
-                "type": "string",
-                "description": "The ticker symbol, e.g. KER.",
-            }
-        },
-        "required": ["ticker"],
-    })
+    // There, and a string, because the schema says so.
+    let ticker = arguments["ticker"].as_str().unwrap_or_default();
+    println!("[quote] {actor} asks for {ticker}");
+    match PRICES.iter().find(|(name, _)| *name == ticker) {
+        Some((_, price)) => Ok(format!("{ticker} was last traded at {price:.2}")),
+        None => Err(Error::Value(format!("There is no price for '{ticker}'."))),
+    }
 }
 
 fn main() -> Result<()> {
-    let api_key = std::env::var("OPENAI_API_KEY").unwrap_or_default();
-    if api_key.is_empty() {
-        eprintln!("Set OPENAI_API_KEY first.");
-        std::process::exit(1);
-    }
-
-    let provider = Arc::new(OpenAiProvider::new(OpenAiConfig {
-        api_key,
-        ..Default::default()
-    })?);
-
     let mut session = Session::new(SessionConfig {
         gameplan: "debate".to_string(),
         topic: "Is KER fairly priced against ACME and NRTH?".to_string(),
-        provider: Some(provider),
-        channel: Some(Arc::new(ConsoleChannel::default())),
         ..Default::default()
     })?;
-
-    // `Skill` is reserved — the runtime builds one per turn — and a duplicate
-    // name is refused, so this returns a `Result` rather than swallowing either.
     session.add_tool(
         "quote",
-        "Look up a ticker's last traded price.",
-        quote_schema(),
+        "Look up what a share was last traded at.",
+        json!({
+            "type": "object",
+            "properties": {
+                "ticker": {"type": "string", "enum": ["KER", "ACME", "NRTH"]},
+            },
+            "required": ["ticker"],
+        }),
         Arc::new(quote),
     )?;
 
-    session.add_agent(Agent {
-        persona: Some("Value investor who checks every number".to_string()),
-        ..Agent::new("Alice").with_model("gpt-4o")
-    })?;
-    session.add_agent(Agent {
-        persona: Some("Momentum trader who distrusts fundamentals".to_string()),
-        ..Agent::new("Bob").with_model("gpt-4o")
-    })?;
-    session.add_agent(
-        Agent::new("Mod")
-            .with_model("gpt-4o")
-            .with_role("orchestrator"),
-    )?;
-
     let result = session.run()?;
-    println!("\nSummary: {}", result.summary());
+
+    println!("\nIn short: {}", result.fields["summary"]);
     Ok(())
 }

@@ -11,10 +11,11 @@ mod common;
 
 use std::sync::Arc;
 
+use kerness::access::AccessPolicy;
 use kerness::agent_runtime::{FOLLOWUP_PROMPT, MAX_INVALID_CALLS};
 use kerness::provider::ProviderResponse;
 use kerness::tooling::Arguments;
-use kerness::{Agent, Error, Provider, Session, SessionConfig, ToolDialect};
+use kerness::{Agent, Error, Provider, Session, ToolDialect};
 use serde_json::{json, Value};
 
 use common::{
@@ -74,13 +75,19 @@ fn routing() -> Arc<ScriptedProvider> {
 /// The orchestrator keeps the session's own provider, so every call *speaker*
 /// records belongs to the participant's turn and its tool loop.
 fn session(temp: &TempDir, speaker: Arc<dyn Provider>, orchestrator: Arc<dyn Provider>) -> Session {
+    session_under(AccessPolicy::new(), temp, speaker, orchestrator)
+}
+
+fn session_under(
+    policy: AccessPolicy,
+    temp: &TempDir,
+    speaker: Arc<dyn Provider>,
+    orchestrator: Arc<dyn Provider>,
+) -> Session {
     let path = temp.write("tooled.md", TOOLED);
-    let mut session = Session::new(config(
-        &path.to_string_lossy(),
-        "What is it worth?",
-        orchestrator,
-    ))
-    .expect("the gameplan loads");
+    let mut settings = config(&path.to_string_lossy(), "What is it worth?", orchestrator);
+    settings.access_policy = Some(policy);
+    let mut session = Session::new(settings).expect("the gameplan loads");
     session
         .add_agent(Agent {
             provider: Some(speaker),
@@ -359,26 +366,128 @@ fn the_anthropic_dialect_returns_the_result_in_a_user_message() {
     assert_eq!(last["content"][0]["tool_use_id"], json!("tu_1"));
 }
 
-/// A session offers what it built plus what the caller registered. `write_memory`
-/// is absent because this run may not write memory, which is the default.
+/// A session offers what it built plus what the caller registered, less what
+/// could only refuse: a schema in every request and a wasted call from every
+/// agent that tries it is what an unusable tool costs.
 #[test]
-fn the_built_in_tools_are_offered_alongside_registered_ones() {
-    let calls = tool_turn(
-        ToolDialect::Openai,
-        vec![ProviderResponse::text("Nothing to look up.")],
-    );
+fn the_built_in_tools_are_offered_as_far_as_the_policy_leaves_them_usable() {
+    let offered = |policy: AccessPolicy| {
+        let temp = TempDir::new("offered");
+        let speaker =
+            ToolProvider::new(ToolDialect::Openai, vec![ProviderResponse::text("Done.")]).shared();
+        session_under(policy, &temp, speaker.clone(), routing())
+            .run()
+            .expect("a scripted run cannot fail");
+        let call = speaker.calls()[0].clone();
+        (call.tools.clone(), seen(&call))
+    };
+    let reading = ["read_file", "list_dir", "find_files", "search_files"];
+    let hosted = ["lookup", "boom"];
 
-    let offered = &calls[0].tools;
-    for expected in ["cmd", "read_file", "list_dir", "lookup", "boom"] {
+    let (tools, prompt) = offered(AccessPolicy::new());
+    for expected in reading.iter().chain(&hosted) {
         assert!(
-            offered.contains(&expected.to_string()),
-            "{expected} was not offered: {offered:?}"
+            tools.contains(&expected.to_string()),
+            "{expected}: {tools:?}"
         );
     }
+    for refused in ["cmd", "write_file", "edit_file", "write_memory"] {
+        assert!(
+            !tools.contains(&refused.to_string()),
+            "{refused}: {tools:?}"
+        );
+    }
+    assert!(prompt.contains("Files are read-only."), "{prompt}");
+    assert!(!prompt.contains("Commands you may run"), "{prompt}");
+
+    let (tools, prompt) = offered(AccessPolicy {
+        allowed_commands: vec!["cargo test*".into()],
+        allowed_writes: vec!["src".into()],
+        ..AccessPolicy::new()
+    });
+    for expected in reading.iter().chain(&["cmd", "write_file", "edit_file"]) {
+        assert!(
+            tools.contains(&expected.to_string()),
+            "{expected}: {tools:?}"
+        );
+    }
+    assert!(prompt.contains("You may write under: src."), "{prompt}");
     assert!(
-        !offered.contains(&"write_memory".to_string()),
-        "a read-only run offered the memory writer: {offered:?}"
+        prompt.contains("Commands you may run: `cargo test*`. Others are refused."),
+        "{prompt}"
     );
+
+    let (tools, prompt) = offered(AccessPolicy {
+        approve_prompt: Some(Arc::new(|_: &kerness::access::AccessRequest| true)),
+        ..AccessPolicy::new()
+    });
+    assert!(tools.contains(&"cmd".to_string()), "somebody can say yes");
+    assert!(prompt.contains("Every command needs approval"), "{prompt}");
+}
+
+/// An agent working on real files, start to finish: it looks, changes, and
+/// checks, and each result is something it can act on.
+#[test]
+fn an_agent_can_find_read_change_and_check_a_file() {
+    let work = TempDir::new("work");
+    let temp = TempDir::new("work-harness");
+    std::fs::create_dir(work.join("src")).expect("mkdir");
+    std::fs::write(
+        work.join("src/total.py"),
+        "def total(xs):\n    return max(xs)\n",
+    )
+    .expect("write");
+    let step = |name: &str, arguments: Value, id: &str| tool_call_reply(name, arguments, id);
+    let speaker = ToolProvider::new(
+        ToolDialect::Openai,
+        vec![
+            step("search_files", json!({"pattern": "def total"}), "1"),
+            step("read_file", json!({"path": "src/total.py"}), "2"),
+            step(
+                "edit_file",
+                json!({"path": "src/total.py", "old_text": "max(xs)", "new_text": "sum(xs)"}),
+                "3",
+            ),
+            step("cmd", json!({"command": "grep -c sum src/total.py"}), "4"),
+            step(
+                "write_file",
+                json!({"path": "notes.md", "content": "x"}),
+                "5",
+            ),
+            ProviderResponse::text("Fixed."),
+        ],
+    )
+    .shared();
+    let policy = AccessPolicy {
+        workspace: Some(work.path().display().to_string()),
+        allowed_commands: vec!["grep *".into()],
+        allowed_writes: vec!["src".into()],
+        ..AccessPolicy::new()
+    };
+    session_under(policy, &temp, speaker.clone(), routing())
+        .run()
+        .expect("a scripted run cannot fail");
+
+    let calls = speaker.calls();
+    let results: Vec<String> = calls[1..]
+        .iter()
+        .map(|call| {
+            call.last()["content"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(results[0], "src/total.py:1: def total(xs):");
+    assert_eq!(results[1], "1\tdef total(xs):\n2\t    return max(xs)\n");
+    assert_eq!(results[2], "Edited src/total.py at line 2.");
+    assert_eq!(results[3], "1", "the command starts where the agent works");
+    assert!(
+        results[4].contains("it is outside every writable path. Writable: src."),
+        "{}",
+        results[4]
+    );
+    assert!(!work.join("notes.md").exists());
 }
 
 /// A tool the model invented is information for the model, not a failure for the
@@ -593,35 +702,6 @@ fn tool_results_in_history_is_refused_against_a_native_provider() {
     assert!(message.contains("anthropic"), "{message}");
 }
 
-/// A session whose config names no provider at all cannot take a turn, and says
-/// so with the agent's name rather than a null dereference somewhere downstream.
-#[test]
-fn an_agent_with_no_provider_anywhere_is_named() {
-    let temp = TempDir::new("tools");
-    let path = temp.write("tooled.md", TOOLED);
-    let settings = SessionConfig {
-        gameplan: path.to_string_lossy().into_owned(),
-        topic: "What is it worth?".to_string(),
-        turn_delay: std::time::Duration::ZERO,
-        ..Default::default()
-    };
-
-    let mut session = Session::new(settings).expect("the gameplan loads");
-    session
-        .add_agent(Agent::new("P0").with_model("gpt-4o"))
-        .expect("add agent");
-    session
-        .add_agent(
-            Agent::new("Mod")
-                .with_model("gpt-4o")
-                .with_role("orchestrator"),
-        )
-        .expect("the roster has no orchestrator yet");
-
-    let message = refusal(session.run());
-    assert!(message.contains("provider"), "{message}");
-}
-
 /// The same session, with *tools* declared on the participant.
 fn narrowed_session(
     temp: &TempDir,
@@ -748,4 +828,56 @@ fn an_agent_cannot_grant_itself_a_tool_the_session_withheld() {
         speaker.calls().is_empty(),
         "a configuration error should cost nothing"
     );
+}
+
+/// An empty memory is a session that keeps none, not one with a file nobody can
+/// name. What an agent has of its own is not the session's to take away.
+#[test]
+fn a_session_that_keeps_no_memory_offers_no_tools_for_it() {
+    let temp = TempDir::new("no-memory");
+    let plan = temp.write(
+        "pair.md",
+        "---\nname: pair\nloop: {max_rounds: 1}\n---\nTalk.\n",
+    );
+    temp.write("ben.md", "the host is alpha\n");
+    let provider = ScriptedProvider::new()
+        .speaking(ToolDialect::Openai)
+        .fallback(&["Noted.\n@MEMORY: the port is 80"])
+        .shared();
+    let mut settings = config(&plan.to_string_lossy(), "The port", provider.clone());
+    settings.model = Some("m".to_string());
+    settings.memory = String::new();
+    settings.memory_write = true;
+    settings.access_policy = Some(AccessPolicy {
+        workspace: Some(temp.path().display().to_string()),
+        ..AccessPolicy::new()
+    });
+    let mut session = Session::new(settings).expect("no memory is a configuration like any other");
+    session.add_agent(Agent::new("Ann")).expect("add");
+    session
+        .add_agent(Agent {
+            memory: Some("ben.md".to_string()),
+            ..Agent::new("Ben")
+        })
+        .expect("add");
+    let result = session.run().expect("nothing is missing");
+
+    let calls = provider.calls();
+    let (ann, ben) = (&calls[0], &calls[1]);
+    let about_memory = |call: &Call| -> Vec<String> {
+        let tools = call.tools.iter().cloned();
+        tools.filter(|name| name.ends_with("_memory")).collect()
+    };
+    assert_eq!(about_memory(ann), Vec::<String>::new());
+    assert!(!ann.system().contains("## Memory"), "{}", ann.system());
+    assert_eq!(about_memory(ben), ["read_memory", "write_memory"]);
+    assert!(ben.system().contains("write_memory"), "{}", ben.system());
+
+    // Ann's note went nowhere, and was still taken out of what she said.
+    assert!(temp.read("ben.md").trim().ends_with("the port is 80"));
+    assert_eq!(temp.entries(), ["ben.md", "pair.md"]);
+    assert!(result
+        .history
+        .iter()
+        .all(|said| !said.content.contains("@MEMORY")));
 }

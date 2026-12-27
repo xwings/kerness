@@ -3,7 +3,9 @@
 import pytest
 
 from kerness.exceptions import GameplanLoadError, SessionError
+from kerness.agent import Agent
 from kerness.harness import (
+    AccessSpec,
     HarnessSpec,
     LoopSpec,
     Permitted,
@@ -56,7 +58,8 @@ class TestParseLoop:
         opts out of it, not into it."""
         loop = parse({}).loop
         assert loop.terminate_on == ("END_SESSION",)
-        assert loop.max_rounds == 3
+        # Left open: how many it runs depends on what else is declared.
+        assert loop.max_rounds is None
         assert loop.max_concurrent_agents == 1
         assert LoopSpec().max_concurrent_agents == 1
         assert loop.phases == ()
@@ -118,6 +121,23 @@ class TestParsePhases:
         assert think == PhaseSpec(name="think", instruction="Alone.", rounds=2)
         assert rethink.rethink is True
         assert rethink.rounds == 1
+        assert (rethink.agents, rethink.parallel, rethink.advance_on) == ((), False, None)
+
+    def test_a_phase_says_who_works_in_it_and_how(self):
+        (build, judge, pair) = parse({"loop": {"phases": [
+            {"name": "build", "agents": ["Maker", "Checker"], "advance_on": "OK"},
+            {"name": "judge", "parallel": True},
+            {"name": "pair", "parallel": 2},
+        ]}}).loop.phases
+        assert build.agents == ("Maker", "Checker")
+        assert build.advance_on == "OK"
+        assert judge.parallel is True
+        assert pair.parallel == 2 and pair.parallel is not True
+        assert judge == PhaseSpec(name="judge", parallel=True)
+        assert pair == PhaseSpec(name="pair", parallel=2)
+        assert "parallel=True" in repr(judge)
+        with pytest.raises(ValueError, match="at least 1"):
+            PhaseSpec(name="none", parallel=0)
 
     @pytest.mark.parametrize("phases, message", [
         ([{"instruction": "x"}], "missing 'name'"),
@@ -125,6 +145,8 @@ class TestParsePhases:
         ([{"name": "Think Hard"}], "lowercase slug"),
         ({"name": "think"}, "must be a list"),
         ([{"name": "think", "rethink": "false"}], "must be a boolean"),
+        ([{"name": "a", "agents": []}], "names nobody"),
+        ([{"name": "a", "parallel": "yes"}], "must be true, false, or"),
     ])
     def test_a_malformed_phase_list_is_rejected(self, phases, message):
         with pytest.raises(GameplanLoadError, match=message):
@@ -271,6 +293,34 @@ class TestValidateHarness:
         assert "at least 4" in message
         assert "duplicate agent name" in message
         assert "teleport" in message
+
+
+class TestWhatAFileDeclaresForItself:
+    def test_every_new_key_reads_back_as_it_was_written(self):
+        spec = parse({
+            "model": "anthropic/claude-opus-5-6", "reasoning_effort": "low",
+            "persona": "Dry.", "language": "Dutch", "metadata": {"version": 3},
+            "team": {"Ann": "Look.", "Ben": {"role": "Settle.", "tools": ["cmd"]}},
+            "access": {"write": ["src"], "commands": "make *", "hosts": ["example.com"]},
+        })
+        assert (spec.model, spec.reasoning_effort) == ("anthropic/claude-opus-5-6", "low")
+        assert (spec.persona, spec.language) == ("Dry.", "Dutch")
+        assert spec.metadata == {"version": 3}
+        assert spec.team == (Agent("Ann", role="Look."), Agent("Ben", role="Settle.", tools=["cmd"]))
+        assert spec.access == AccessSpec(write=["src"], commands=["make *"], hosts=["example.com"])
+        assert spec.access.asks()
+        assert spec.access.lines() == [
+            "write under src", "run make *", "name no other host than example.com",
+        ]
+        # What the constructor takes is what the file would have said.
+        assert spec == HarnessSpec(
+            model=spec.model, reasoning_effort="low", persona="Dry.", language="Dutch",
+            metadata={"version": 3}, team=list(spec.team), access=spec.access,
+        )
+
+    def test_an_unknown_key_is_refused_with_the_one_that_was_meant(self):
+        with pytest.raises(GameplanLoadError, match="Did you mean 'max_rounds'"):
+            parse({"loop": {"max_round": 2}})
 
 
 class TestDefaults:

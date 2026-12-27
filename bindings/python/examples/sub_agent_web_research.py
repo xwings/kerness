@@ -1,58 +1,40 @@
 #!/usr/bin/env python3
-"""Three-agent web research using agent-browser and a research gameplan."""
+"""What agents may do on this machine, and how to let them do more.
 
-from __future__ import annotations
+They read the files of the directory they work in, and that is all until somebody
+says otherwise. This program lets them run one command more, which is what the
+`agent-browser` skill needs to look things up on the web. A command that is not
+on the list is refused, and the agent is told what would be allowed instead.
 
-import os
-import sys
+It needs the `agent-browser` command. Without it the calls fail, the agents are
+told so, and they answer from what they know.
+
+    export KERNESS_MODEL=anthropic/claude-opus-5-6 ANTHROPIC_API_KEY=sk-ant-...
+    python sub_agent_web_research.py
+"""
 
 import kerness
 
+TOPIC = """\
+Sub-agents: what they are, and how far their development is.
+
+Use the agent-browser skill. Open two or three sources, and cite each with its
+title and its full address."""
+
 
 def main() -> None:
-    api_key = os.environ.get("OPENAI_API_KEY", "")
-    if not api_key:
-        print("Set OPENAI_API_KEY environment variable first.")
-        sys.exit(1)
-
-    # policy = kerness.AccessPolicy(
-    #     auto_approve_prefixes=["agent-browser"],
-    # )
-
     session = kerness.Session(
-        gameplan="research",
-        topic=(
-            "Sub-agent: definition and current development status.\n\n"
-            "Each participant must use the agent-browser skill to "
-            "guide their web research workflow, use Google for search, open "
-            "2-3 sources, then cite them with detailed page information "
-            "(page title + full URL). The "
-            "orchestrator should synthesize a final summary."
-        ),
-        provider=kerness.OpenAIProvider(api_key=api_key),
-        channel=kerness.ConsoleChannel(),
-        access_policy=None,
+        "research",
+        TOPIC,
+        access_policy=kerness.AccessPolicy(allowed_commands=["agent-browser *"]),
     )
-
-    session.exec = ["agent-browser*"]
-
-    session.add_agent("Alex", model="gpt-5.1", persona="Systems researcher")
-    session.add_agent("Bo", model="gpt-5.2", persona="AI product analyst")
-    session.add_agent("Chen", model="gpt-5.1", persona="ML engineer")
-    session.add_agent("Lead", model="gpt-5.2", role="orchestrator")
-
-    session.add_skill("summarize")
-    session.add_skill("fact-check")
     session.add_skill("agent-browser")
-
+    session.add_skill("fact-check")
 
     result = session.run()
 
-    print("\n--- Result ---")
-    print(f"Topic: {result.topic}")
-    print(f"Turns: {result.turns_completed}")
-    if result.summary:
-        print(f"Summary: {result.summary}")
+    print("\n--- What could not be established ---")
+    print(result.fields["limitations"])
 
 
 if __name__ == "__main__":

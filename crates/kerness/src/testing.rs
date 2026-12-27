@@ -12,6 +12,10 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// A debate whose every turn an orchestrator calls for. The bundled one calls
+/// on its participants itself, so what routing does is tested on this one.
+pub const ROUTED: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/debate.md");
+
 /// A directory removed when the handle drops.
 pub struct TempDir(pub PathBuf);
 

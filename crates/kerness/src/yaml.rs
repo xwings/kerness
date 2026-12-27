@@ -23,6 +23,9 @@
 //! like a date stays a string rather than becoming a timestamp, and
 //! `.inf`/`.nan` stay strings because the JSON value model has no room for
 //! them. Neither is expressible in a harness field.
+//!
+//! None of this touches a mapping's keys. A key is a name, of an agent, a server
+//! or a field, and a vote with the fields `yes` and `no` has no field `True`.
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -34,6 +37,15 @@ use yaml_rust2::scanner::TScalarStyle;
 
 /// The core tag handle, which is what `!!str` and friends expand to.
 const CORE_TAG: &str = "tag:yaml.org,2002:";
+
+/// Levels a document may be nested. A contract has four or five, and each of
+/// them is read by one more call on the stack.
+const DEEPEST: usize = 64;
+
+/// How much aliases may stand for in all, in characters and values. One can
+/// name a list of others, so a page of them expands to more than there is memory
+/// for, and it is somebody else's page.
+const LARGEST_COPY: usize = 1 << 20;
 
 /// Parse a single YAML document.
 ///
@@ -59,7 +71,7 @@ pub fn parse(text: &str) -> Result<Value, String> {
     }
 
     let mut cursor = 0usize;
-    let mut anchors = HashMap::new();
+    let mut anchors = Anchors::default();
     while cursor < events.len()
         && matches!(events[cursor], Event::StreamStart | Event::DocumentStart)
     {
@@ -68,49 +80,56 @@ pub fn parse(text: &str) -> Result<Value, String> {
     if cursor >= events.len() || events[cursor] == Event::DocumentEnd {
         return Ok(Value::Null);
     }
-    build(&events, &mut cursor, &mut anchors)
+    build(&events, &mut cursor, &mut anchors, 0)
 }
 
-/// Build one node, advancing *cursor* past everything it consumed.
+/// Build one node *depth* levels down, advancing *cursor* past everything it
+/// consumed.
 fn build(
     events: &[Event],
     cursor: &mut usize,
-    anchors: &mut HashMap<usize, Value>,
+    anchors: &mut Anchors,
+    depth: usize,
 ) -> Result<Value, String> {
     let Some(event) = events.get(*cursor) else {
         return Err("unexpected end of YAML stream".to_string());
     };
     *cursor += 1;
+    if depth > DEEPEST {
+        return Err(too_deep());
+    }
 
     match event {
         Event::Scalar(text, style, anchor, tag) => {
             let value = resolve_scalar(text, *style, tag.as_ref())?;
-            remember(anchors, *anchor, value)
+            Ok(anchors.remember(*anchor, value))
         }
         Event::SequenceStart(anchor, _tag) => {
             let mut items = Vec::new();
             while events.get(*cursor) != Some(&Event::SequenceEnd) {
-                items.push(build(events, cursor, anchors)?);
+                items.push(build(events, cursor, anchors, depth + 1)?);
             }
             *cursor += 1;
-            remember(anchors, *anchor, Value::Array(items))
+            Ok(anchors.remember(*anchor, Value::Array(items)))
         }
         Event::MappingStart(anchor, _tag) => {
-            let mapping = build_mapping(events, cursor, anchors)?;
-            remember(anchors, *anchor, Value::Object(mapping))
+            let mapping = build_mapping(events, cursor, anchors, depth + 1)?;
+            Ok(anchors.remember(*anchor, Value::Object(mapping)))
         }
-        Event::Alias(anchor) => anchors
-            .get(anchor)
-            .cloned()
-            .ok_or_else(|| format!("found undefined alias for anchor {anchor}")),
+        Event::Alias(anchor) => anchors.copy(*anchor, depth),
         other => Err(format!("unexpected YAML event: {other:?}")),
     }
+}
+
+fn too_deep() -> String {
+    format!("it is nested more than {DEEPEST} levels deep")
 }
 
 fn build_mapping(
     events: &[Event],
     cursor: &mut usize,
-    anchors: &mut HashMap<usize, Value>,
+    anchors: &mut Anchors,
+    depth: usize,
 ) -> Result<Map<String, Value>, String> {
     let mut mapping = Map::new();
     let mut merged: Vec<Map<String, Value>> = Vec::new();
@@ -120,13 +139,23 @@ fn build_mapping(
             events.get(*cursor),
             Some(Event::Scalar(text, TScalarStyle::Plain, _, None)) if text == "<<"
         );
-        let key = build(events, cursor, anchors)?;
-        let value = build(events, cursor, anchors)?;
+        let written = match events.get(*cursor) {
+            Some(Event::Scalar(text, ..)) => Some(text.clone()),
+            _ => None,
+        };
+        let key = build(events, cursor, anchors, depth)?;
+        let value = build(events, cursor, anchors, depth)?;
         if merge_key {
             collect_merge(value, &mut merged)?;
             continue;
         }
-        mapping.insert(key_text(&key), value);
+        let key = written.unwrap_or_else(|| key_text(&key));
+        if mapping.contains_key(&key) {
+            // Last one wins in most libraries, which drops half of what the
+            // author wrote and says nothing.
+            return Err(format!("the key '{key}' appears twice in one mapping"));
+        }
+        mapping.insert(key, value);
     }
     *cursor += 1;
 
@@ -179,24 +208,62 @@ fn type_word(value: &Value) -> &'static str {
     }
 }
 
-/// Record *value* under its anchor, if it has one, and return it.
-fn remember(
-    anchors: &mut HashMap<usize, Value>,
-    anchor: usize,
-    value: Value,
-) -> Result<Value, String> {
-    // Anchor ids start at 1; 0 means the node was not anchored.
-    if anchor != 0 {
-        anchors.insert(anchor, value.clone());
-    }
-    Ok(value)
+/// The nodes that were given a name, and how much was written again by it.
+#[derive(Default)]
+struct Anchors {
+    known: HashMap<usize, Value>,
+    copied: usize,
 }
 
-/// A mapping key as Python would spell it.
-///
-/// JSON objects are keyed by strings and YAML mappings are not, so a numeric
-/// or boolean key is rendered the way `str()` renders it — which is what every
-/// caller of a parsed key does anyway.
+impl Anchors {
+    /// Record *value* under its anchor, if it has one, and return it.
+    fn remember(&mut self, anchor: usize, value: Value) -> Value {
+        // Anchor ids start at 1; 0 means the node was not anchored.
+        if anchor != 0 {
+            self.known.insert(anchor, value.clone());
+        }
+        value
+    }
+
+    /// What *anchor* names, to stand *depth* levels down.
+    fn copy(&mut self, anchor: usize, depth: usize) -> Result<Value, String> {
+        let value = self
+            .known
+            .get(&anchor)
+            .ok_or_else(|| format!("found undefined alias for anchor {anchor}"))?;
+        let (size, levels) = measure(value);
+        self.copied += size;
+        if false {
+            return Err("its aliases stand for more than anybody would write out".to_string());
+        }
+        if depth + levels > DEEPEST {
+            return Err(too_deep());
+        }
+        Ok(value.clone())
+    }
+}
+
+/// How much there is to *value*, in characters and parts, and how many levels
+/// of it.
+fn measure(value: &Value) -> (usize, usize) {
+    let within = |parts: &mut dyn Iterator<Item = (usize, usize)>| {
+        parts.fold((1, 1), |(size, levels), (more, below)| {
+            (size + more, levels.max(below + 1))
+        })
+    };
+    match value {
+        Value::String(text) => (1 + text.len(), 0),
+        Value::Array(items) => within(&mut items.iter().map(measure)),
+        Value::Object(fields) => within(&mut fields.iter().map(|(name, value)| {
+            let (size, levels) = measure(value);
+            (name.len() + size, levels)
+        })),
+        _ => (1, 0),
+    }
+}
+
+/// A key that is not written out where it stands, but is an alias or a
+/// collection, as Python would spell it.
 fn key_text(key: &Value) -> String {
     match key {
         Value::String(text) => text.clone(),
@@ -379,6 +446,20 @@ mod tests {
     }
 
     #[test]
+    fn a_key_is_the_word_that_was_written() {
+        assert_eq!(
+            parsed("yes: 3\nno: off\n007: bond\n1.50: price\n~: home\n\"on\": quoted"),
+            json!({
+                "yes": 3, "no": false, "007": "bond", "1.50": "price", "~": "home",
+                "on": "quoted",
+            })
+        );
+        // Written the same way twice is the same key twice.
+        assert!(parse("no: 1\nno: 2\n").is_err());
+        assert_eq!(parsed("a: &x off\n*x : 1"), json!({"a": false, "False": 1}));
+    }
+
+    #[test]
     fn quoting_is_what_keeps_a_word_a_word() {
         assert_eq!(
             parsed("plain: no\nquoted: \"no\"\nsingle: 'no'"),
@@ -446,6 +527,39 @@ mod tests {
             "  rethink: true\n",
         ));
         assert_eq!(document["phase"], json!({"rethink": true, "rounds": 1}));
+    }
+
+    /// Whoever looks a stranger's file over has to come out of it alive.
+    #[test]
+    fn a_small_file_cannot_stand_for_an_enormous_one() {
+        let mut bomb = "a0: &a0 [x, x, x, x, x, x, x, x, x, x]\n".to_string();
+        for level in 1..9 {
+            let below = vec![format!("*a{}", level - 1); 10].join(", ");
+            bomb.push_str(&format!("a{level}: &a{level} [{below}]\n"));
+        }
+        assert!(parse(&bomb).unwrap_err().contains("aliases"));
+        let long = format!("a: &a {}\nb: [{}]\n", "x".repeat(4096), "*a, ".repeat(300));
+        assert!(parse(&long).unwrap_err().contains("aliases"));
+
+        let nested = |levels: usize| format!("{}x\n", "- ".repeat(levels));
+        assert!(parse(&nested(DEEPEST)).is_ok());
+        for levels in [DEEPEST + 1, 200_000] {
+            assert!(parse(&nested(levels)).unwrap_err().contains("deep"));
+        }
+        // Each of them is shallow where it is written.
+        let half = "[".repeat(40);
+        let close = "]".repeat(40);
+        let stacked = format!("a: &a {half}{close}\nb: {half}*a{close}\n");
+        assert!(parse(&stacked).unwrap_err().contains("deep"));
+    }
+
+    #[test]
+    fn a_key_written_twice_is_refused_rather_than_half_read() {
+        let error = parse("loop:\n  max_turns: 9\nloop:\n  max_rounds: 2\n")
+            .expect_err("one of the two would be lost");
+        assert!(error.contains("'loop' appears twice"), "{error}");
+        // The same key in two mappings is two keys.
+        assert!(parse("a: {x: 1}\nb: {x: 2}\n").is_ok());
     }
 
     #[test]

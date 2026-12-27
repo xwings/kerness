@@ -10,7 +10,7 @@
 # Publishing runs on `v*` tags after every wheel and the clean sdist install
 # pass. The `pypi` environment must allow tags matching `v*`; a branch rule for
 # `main` does not allow tags. Required reviewers are optional; leave them unset
-# for automatic publishing. See README.md#releasing for the one-time setup.
+# for automatic publishing. See CONTRIBUTING.md#releasing for the one-time setup.
 #
 # The crate is not published from here. To start, add to the end of this file:
 #
@@ -89,9 +89,8 @@ jobs:
     needs: sdist
     runs-on: ubuntu-latest
     steps:
-      # Deliberately no checkout. The interpreter must find the gameplans, the
-      # personas and the skills inside the installed package, and a working
-      # tree sitting next to it would hide the case where it cannot.
+      # Deliberately no checkout. What is built in has to be in the installed
+      # package, and a working tree next to it would hide that it is not.
       - uses: actions/setup-python@v5
         with:
           python-version: "3.10"
@@ -108,6 +107,9 @@ jobs:
 
       - name: Self-check
         run: python -m kerness.selfcheck
+
+      - name: Command
+        run: kerness check debate --model ollama/any
 
   release:
     name: Attach to the release

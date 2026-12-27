@@ -13,7 +13,8 @@
 //! one a human is waiting on — should return the error instead.
 //!
 //! ```sh
-//! OPENROUTER_API_KEY=sk-... cargo run -p kerness --example custom_channel
+//! export KERNESS_MODEL=anthropic/claude-opus-5-6 ANTHROPIC_API_KEY=sk-ant-...
+//! cargo run -p kerness --example custom_channel
 //! ```
 
 use std::fs::OpenOptions;
@@ -21,19 +22,16 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use kerness::agent::Agent;
 use kerness::channel::{Channel, ConsoleChannel, MultiChannel};
 use kerness::error::Result;
-use kerness::provider::{OpenRouterConfig, OpenRouterProvider};
 use kerness::session::{Session, SessionConfig};
 use serde_json::json;
 
 /// Appends one JSON object per message.
 ///
-/// The lock is not for the framework's sake — a session runs on one thread and
-/// nothing here is concurrent — but because [`Channel`] requires `Sync`, and a
-/// channel that a caller also writes to from elsewhere should not interleave
-/// half-written lines.
+/// The lock is not for the session's sake, which delivers one message at a time,
+/// but because [`Channel`] requires `Sync`, and a channel that a caller also
+/// writes to from elsewhere should not interleave half-written lines.
 struct JsonLinesChannel {
     path: PathBuf,
     lock: Mutex<()>,
@@ -66,30 +64,9 @@ impl Channel for JsonLinesChannel {
         self.append(sender, message);
         Ok(())
     }
-
-    fn send_system(&self, message: &str) -> Result<()> {
-        self.append("system", message);
-        Ok(())
-    }
-
-    /// Named for `MultiChannel`'s failure log, which is the only reader.
-    fn type_name(&self) -> String {
-        "JsonLinesChannel".to_string()
-    }
 }
 
 fn main() -> Result<()> {
-    let api_key = std::env::var("OPENROUTER_API_KEY").unwrap_or_default();
-    if api_key.is_empty() {
-        eprintln!("Set OPENROUTER_API_KEY first.");
-        std::process::exit(1);
-    }
-
-    let provider = Arc::new(OpenRouterProvider::new(OpenRouterConfig {
-        api_key,
-        ..Default::default()
-    }));
-
     // Every message goes to both. One failing does not stop the other, and does
     // not stop the run.
     let channel = Arc::new(MultiChannel::new(vec![
@@ -100,21 +77,12 @@ fn main() -> Result<()> {
     let mut session = Session::new(SessionConfig {
         gameplan: "debate".to_string(),
         topic: "Should the cache be write-through?".to_string(),
-        provider: Some(provider),
         channel: Some(channel),
         ..Default::default()
     })?;
 
-    session.add_agent(Agent::new("Alice").with_model("openai/gpt-4o"))?;
-    session.add_agent(Agent::new("Bob").with_model("anthropic/claude-sonnet-4"))?;
-    session.add_agent(
-        Agent::new("Mod")
-            .with_model("openai/gpt-4o")
-            .with_role("orchestrator"),
-    )?;
-
     let result = session.run()?;
-    println!("\nSummary: {}", result.summary());
-    println!("Transcript written to transcript.jsonl");
+    println!("\nIn short: {}", result.fields["summary"]);
+    println!("All of it is in transcript.jsonl.");
     Ok(())
 }

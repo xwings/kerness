@@ -10,8 +10,8 @@ use std::sync::{Arc, OnceLock};
 
 use kerness::gameplan::GameplanConfig;
 use kerness::harness::{
-    AgentsSpec, HarnessSpec, LoopSpec, OrchestratorSpec, ParticipantSpec, Permitted, PhaseSpec,
-    ResultField, ResultType,
+    AccessSpec, AgentsSpec, HarnessSpec, LoopSpec, MemberSpec, OrchestratorSpec, ParticipantSpec,
+    Permitted, PhaseSpec, ResultField, ResultType, ALL_AT_ONCE,
 };
 use kerness::persona::PersonaConfig;
 use kerness::provider::{ProviderResponse, ReasoningEffort};
@@ -23,13 +23,14 @@ use kerness::toolkit::ToolResult;
 use kerness::toolschema::ToolDialect;
 use kerness::{Agent, Memory, Message, Turn};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyString, PyTuple, PyType};
+use pyo3::types::{PyBool, PyDict, PyList, PyTuple, PyType};
 use serde_json::Value;
 
 use crate::convert::{
-    chat_message_to_py, map_from_py, map_to_py, optional_map, value_from_py, value_to_py,
+    chat_message_to_py, map_from_py, map_to_py, optional_map, tool_text, value_from_py, value_to_py,
 };
 use crate::errors::{to_py, Catch, Raise};
+use crate::mcp::{servers, PyMcpServer};
 use crate::provider::bind_provider;
 
 // ---------------------------------------------------------------- ToolDialect
@@ -135,27 +136,10 @@ impl ToolHandler for PyHandler {
             } else {
                 callable.call1((arguments,))?
             };
-            stringify(&value)
+            tool_text(&value)
         })
         .catch()
     }
-}
-
-/// Render a handler's return value as text for the model.
-///
-/// A list becomes a comma-joined string, which is what `list_dir` produces.
-fn stringify(value: &Bound<'_, PyAny>) -> PyResult<String> {
-    if let Ok(text) = value.downcast::<PyString>() {
-        return Ok(text.to_str()?.to_owned());
-    }
-    if value.downcast::<PyList>().is_ok() || value.downcast::<PyTuple>().is_ok() {
-        let mut parts = Vec::new();
-        for item in value.try_iter()? {
-            parts.push(item?.str()?.to_string_lossy().into_owned());
-        }
-        return Ok(parts.join(", "));
-    }
-    Ok(value.str()?.to_string_lossy().into_owned())
 }
 
 /// A framework handler, seen from Python as an ordinary callable.
@@ -616,9 +600,10 @@ impl PyTurn {
         &self.inner.msg_type
     }
 
-    /// The chat message this turn renders to.
-    fn render<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        chat_message_to_py(py, &self.inner.render())
+    /// The chat message *viewer* is shown for this turn.
+    #[pyo3(signature = (viewer=""))]
+    fn render<'py>(&self, py: Python<'py>, viewer: &str) -> PyResult<Bound<'py, PyDict>> {
+        chat_message_to_py(py, &self.inner.render(viewer))
     }
 
     fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
@@ -654,6 +639,32 @@ impl PyAgent {
     /// A clone of the framework agent, which is what a session stores.
     pub fn snapshot(&self) -> Agent {
         self.inner.clone()
+    }
+
+    /// One of the agents a harness file declares, which bring no provider.
+    pub fn declared(member: &MemberSpec) -> Self {
+        PyAgent {
+            inner: Agent::from(member),
+            provider: None,
+        }
+    }
+
+    /// The same agent as a file would declare it.
+    fn member(&self) -> MemberSpec {
+        let agent = self.snapshot();
+        MemberSpec {
+            name: agent.name,
+            role: agent.role,
+            persona: agent.persona,
+            model: agent.model,
+            reasoning_effort: agent.reasoning_effort,
+            language: agent.language,
+            system_prompt: agent.system_prompt,
+            skills: agent.skills,
+            tools: agent.tools,
+            memory: agent.memory,
+            workspace: agent.workspace,
+        }
     }
 }
 
@@ -1166,7 +1177,9 @@ impl PySkillConfig {
         requires_tools=Vec::new(),
         base_dir=None,
         builtin=false,
+        trusted=false,
     ))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         name: String,
         description: String,
@@ -1175,6 +1188,7 @@ impl PySkillConfig {
         requires_tools: Vec<String>,
         base_dir: Option<PathBuf>,
         builtin: bool,
+        trusted: bool,
     ) -> Self {
         PySkillConfig {
             inner: SkillConfig {
@@ -1185,6 +1199,7 @@ impl PySkillConfig {
                 requires_tools,
                 base_dir,
                 builtin,
+                trusted,
             },
         }
     }
@@ -1271,6 +1286,18 @@ impl PySkillConfig {
         self.inner.builtin = value;
     }
 
+    /// Whether activating it opens its bundled files as if it were built in,
+    /// because a harness file the caller trusts named it.
+    #[getter]
+    fn trusted(&self) -> bool {
+        self.inner.trusted
+    }
+
+    #[setter]
+    fn set_trusted(&mut self, value: bool) {
+        self.inner.trusted = value;
+    }
+
     /// The bundled directories this skill grants read access to.
     fn bundle_paths(&self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
         self.inner
@@ -1305,6 +1332,83 @@ pub fn path_to_py(py: Python<'_>, path: &str) -> PyResult<Py<PyAny>> {
 }
 
 // -------------------------------------------------------------- harness specs
+
+/// What a harness file asks to be allowed. It asks; `Session(trust_harness=True)`
+/// or an `AccessPolicy` grants.
+#[pyclass(name = "AccessSpec", module = "kerness._core", frozen)]
+#[derive(Clone)]
+pub struct PyAccessSpec {
+    pub inner: AccessSpec,
+}
+
+#[pymethods]
+impl PyAccessSpec {
+    #[new]
+    #[pyo3(signature = (read=Vec::new(), write=Vec::new(), commands=Vec::new(), hosts=Vec::new()))]
+    fn new(
+        read: Vec<String>,
+        write: Vec<String>,
+        commands: Vec<String>,
+        hosts: Vec<String>,
+    ) -> Self {
+        PyAccessSpec {
+            inner: AccessSpec {
+                read,
+                write,
+                commands,
+                hosts,
+            },
+        }
+    }
+
+    /// Files and directories to read outside the workspace.
+    #[getter]
+    fn read<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        PyTuple::new(py, &self.inner.read)
+    }
+
+    /// Files and directories to create and change.
+    #[getter]
+    fn write<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        PyTuple::new(py, &self.inner.write)
+    }
+
+    /// Commands to run, as globs over the whole line.
+    #[getter]
+    fn commands<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        PyTuple::new(py, &self.inner.commands)
+    }
+
+    /// The only hosts a command may name. This one takes away, so it holds
+    /// whether or not the rest is granted.
+    #[getter]
+    fn hosts<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        PyTuple::new(py, &self.inner.hosts)
+    }
+
+    /// Whether it asks for anything a session does not come with.
+    fn asks(&self) -> bool {
+        self.inner.asks()
+    }
+
+    /// What it asks for, one line each, for whoever has to say yes.
+    fn lines(&self) -> Vec<String> {
+        self.inner.lines()
+    }
+
+    fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
+        other
+            .extract::<PyAccessSpec>()
+            .is_ok_and(|other| other.inner == self.inner)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "AccessSpec(read={:?}, write={:?}, commands={:?}, hosts={:?})",
+            self.inner.read, self.inner.write, self.inner.commands, self.inner.hosts
+        )
+    }
+}
 
 /// Whether the harness demands an orchestrator, and what to tell it.
 #[pyclass(name = "OrchestratorSpec", module = "kerness._core", frozen, get_all)]
@@ -1414,53 +1518,128 @@ impl PyAgentsSpec {
 }
 
 /// One named stage of the run.
-#[pyclass(name = "PhaseSpec", module = "kerness._core", frozen, get_all)]
+#[pyclass(name = "PhaseSpec", module = "kerness._core", frozen)]
 #[derive(Clone)]
 pub struct PyPhaseSpec {
-    pub name: String,
-    pub instruction: String,
-    pub rounds: i64,
-    pub rethink: bool,
+    pub inner: PhaseSpec,
 }
 
-impl PyPhaseSpec {
-    pub fn snapshot(&self) -> PhaseSpec {
-        PhaseSpec {
-            name: self.name.clone(),
-            instruction: self.instruction.clone(),
-            rounds: self.rounds,
-            rethink: self.rethink,
-        }
-    }
+/// How many agents a phase runs at the same time, as Python spells it: ``True``
+/// for all of them, ``False`` for one after another, or a number.
+#[derive(FromPyObject)]
+enum Width {
+    // Tried first: a Python bool would pass for a number.
+    Flag(bool),
+    AtMost(usize),
 }
 
 #[pymethods]
 impl PyPhaseSpec {
     #[new]
-    #[pyo3(signature = (name=String::new(), instruction=String::new(), rounds=1, rethink=false))]
-    fn new(name: String, instruction: String, rounds: i64, rethink: bool) -> Self {
-        PyPhaseSpec {
-            name,
-            instruction,
-            rounds,
-            rethink,
-        }
+    #[pyo3(signature = (
+        name=String::new(),
+        instruction=String::new(),
+        rounds=1,
+        rethink=false,
+        agents=Vec::new(),
+        parallel=Width::Flag(false),
+        advance_on=None,
+    ))]
+    fn new(
+        name: String,
+        instruction: String,
+        rounds: i64,
+        rethink: bool,
+        agents: Vec<String>,
+        parallel: Width,
+        advance_on: Option<String>,
+    ) -> PyResult<Self> {
+        let parallel = match parallel {
+            Width::Flag(false) => None,
+            Width::Flag(true) => Some(ALL_AT_ONCE),
+            Width::AtMost(0) => {
+                return Err(to_py(kerness::Error::Value(
+                    "parallel must be True, False, or at least 1".to_string(),
+                )))
+            }
+            Width::AtMost(width) => Some(width),
+        };
+        Ok(PyPhaseSpec {
+            inner: PhaseSpec {
+                name,
+                instruction,
+                rounds,
+                rethink,
+                agents,
+                parallel,
+                advance_on,
+            },
+        })
     }
 
     fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
         other
             .extract::<PyPhaseSpec>()
-            .is_ok_and(|other| other.snapshot() == self.snapshot())
+            .is_ok_and(|other| other.inner == self.inner)
     }
 
     fn __repr__(&self) -> String {
         format!(
-            "PhaseSpec(name={}, instruction={}, rounds={}, rethink={})",
-            repr_str(&self.name),
-            repr_str(&self.instruction),
-            self.rounds,
-            pybool(self.rethink),
+            "PhaseSpec(name={}, instruction={}, rounds={}, rethink={}, agents={}, parallel={})",
+            repr_str(&self.inner.name),
+            repr_str(&self.inner.instruction),
+            self.inner.rounds,
+            pybool(self.inner.rethink),
+            self.inner.agents.len(),
+            match self.inner.parallel {
+                None => pybool(false).to_string(),
+                Some(ALL_AT_ONCE) => pybool(true).to_string(),
+                Some(width) => width.to_string(),
+            },
         )
+    }
+
+    #[getter]
+    fn name(&self) -> &str {
+        &self.inner.name
+    }
+
+    #[getter]
+    fn instruction(&self) -> &str {
+        &self.inner.instruction
+    }
+
+    #[getter]
+    fn rounds(&self) -> i64 {
+        self.inner.rounds
+    }
+
+    #[getter]
+    fn rethink(&self) -> bool {
+        self.inner.rethink
+    }
+
+    /// Who works in the phase, in speaking order; empty for everyone.
+    #[getter]
+    fn agents<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        PyTuple::new(py, &self.inner.agents)
+    }
+
+    /// ``False`` for one after another, ``True`` for everyone at once, or how
+    /// many may work at the same time.
+    #[getter]
+    fn parallel(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        Ok(match self.inner.parallel {
+            None => PyBool::new(py, false).to_owned().into_any().unbind(),
+            Some(ALL_AT_ONCE) => PyBool::new(py, true).to_owned().into_any().unbind(),
+            Some(width) => width.into_pyobject(py)?.into_any().unbind(),
+        })
+    }
+
+    /// The keyword that ends this phase early, or ``None`` for the loop's.
+    #[getter]
+    fn advance_on(&self) -> Option<&str> {
+        self.inner.advance_on.as_deref()
     }
 }
 
@@ -1476,7 +1655,7 @@ impl PyLoopSpec {
     #[new]
     #[pyo3(signature = (
         max_turns=50,
-        max_rounds=3,
+        max_rounds=None,
         terminate_on=None,
         phases=None,
         advance_on="NEXT_PHASE".to_string(),
@@ -1487,7 +1666,7 @@ impl PyLoopSpec {
     #[allow(clippy::too_many_arguments)]
     fn new(
         max_turns: i64,
-        max_rounds: i64,
+        max_rounds: Option<i64>,
         terminate_on: Option<Vec<String>>,
         phases: Option<Vec<PyPhaseSpec>>,
         advance_on: String,
@@ -1508,8 +1687,8 @@ impl PyLoopSpec {
                 terminate_on: terminate_on.unwrap_or_else(|| vec!["END_SESSION".to_string()]),
                 phases: phases
                     .unwrap_or_default()
-                    .iter()
-                    .map(PyPhaseSpec::snapshot)
+                    .into_iter()
+                    .map(|phase| phase.inner)
                     .collect(),
                 advance_on,
                 orchestrator_retries,
@@ -1528,7 +1707,9 @@ impl PyLoopSpec {
         format!(
             "LoopSpec(max_turns={}, max_rounds={}, phases={}, max_concurrent_agents={})",
             self.inner.max_turns,
-            self.inner.max_rounds,
+            self.inner
+                .max_rounds
+                .map_or("None".to_string(), |rounds| rounds.to_string()),
             self.inner.phases.len(),
             self.inner.max_concurrent_agents,
         )
@@ -1539,8 +1720,9 @@ impl PyLoopSpec {
         self.inner.max_turns
     }
 
+    /// What the gameplan declared, or ``None`` when it left it open.
     #[getter]
-    fn max_rounds(&self) -> i64 {
+    fn max_rounds(&self) -> Option<i64> {
         self.inner.max_rounds
     }
 
@@ -1583,10 +1765,7 @@ impl PyLoopSpec {
 
 fn phase_spec(spec: &PhaseSpec) -> PyPhaseSpec {
     PyPhaseSpec {
-        name: spec.name.clone(),
-        instruction: spec.instruction.clone(),
-        rounds: spec.rounds,
-        rethink: spec.rethink,
+        inner: spec.clone(),
     }
 }
 
@@ -1672,6 +1851,15 @@ impl PyHarnessSpec {
         skills=None,
         context=None,
         result=None,
+        model=None,
+        reasoning_effort=None,
+        persona=None,
+        language=None,
+        team=Vec::new(),
+        access=None,
+        metadata=None,
+        topic=None,
+        mcp=Vec::new(),
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -1683,12 +1871,32 @@ impl PyHarnessSpec {
         skills: Option<Vec<String>>,
         context: Option<Vec<String>>,
         result: Option<Vec<PyResultField>>,
-    ) -> Self {
+        model: Option<String>,
+        reasoning_effort: Option<String>,
+        persona: Option<String>,
+        language: Option<String>,
+        team: Vec<PyRef<'_, PyAgent>>,
+        access: Option<PyAccessSpec>,
+        metadata: Option<&Bound<'_, PyAny>>,
+        topic: Option<String>,
+        mcp: Vec<PyMcpServer>,
+    ) -> PyResult<Self> {
         let agents = agents.unwrap_or_else(|| PyAgentsSpec::new(None, None));
-        PyHarnessSpec {
+        Ok(PyHarnessSpec {
             inner: HarnessSpec {
                 name,
                 description,
+                topic,
+                model,
+                reasoning_effort: match reasoning_effort {
+                    Some(level) => Some(ReasoningEffort::parse(&level).raise()?),
+                    None => None,
+                },
+                persona,
+                language,
+                team: team.iter().map(|agent| agent.member()).collect(),
+                access: access.map(|spec| spec.inner).unwrap_or_default(),
+                metadata: optional_map(metadata)?,
                 agents: AgentsSpec {
                     orchestrator: OrchestratorSpec {
                         required: agents.orchestrator.required,
@@ -1701,6 +1909,7 @@ impl PyHarnessSpec {
                 },
                 loop_spec: r#loop.map(|spec| spec.inner).unwrap_or_default(),
                 tools,
+                mcp: mcp.into_iter().map(|server| server.inner).collect(),
                 skills,
                 context,
                 result: result
@@ -1709,7 +1918,7 @@ impl PyHarnessSpec {
                     .map(PyResultField::snapshot)
                     .collect(),
             },
-        }
+        })
     }
 
     fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
@@ -1732,6 +1941,60 @@ impl PyHarnessSpec {
         &self.inner.description
     }
 
+    /// What the session works on when the caller gives it nothing.
+    #[getter]
+    fn topic(&self) -> Option<&str> {
+        self.inner.topic.as_deref()
+    }
+
+    /// The model of every agent that names none, where the session sets none.
+    #[getter]
+    fn model(&self) -> Option<&str> {
+        self.inner.model.as_deref()
+    }
+
+    /// How hard those agents think, as its name, or `None`.
+    #[getter]
+    fn reasoning_effort(&self) -> Option<&str> {
+        self.inner.reasoning_effort.map(ReasoningEffort::as_str)
+    }
+
+    #[getter]
+    fn persona(&self) -> Option<&str> {
+        self.inner.persona.as_deref()
+    }
+
+    #[getter]
+    fn language(&self) -> Option<&str> {
+        self.inner.language.as_deref()
+    }
+
+    /// Who works in the session when the caller seats nobody.
+    #[getter]
+    fn team<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        PyTuple::new(py, self.inner.team.iter().map(PyAgent::declared))
+    }
+
+    /// Everything the file asks for that a session does not come with, one line
+    /// each, for whoever has to say yes. Empty when there is nothing to decide.
+    fn requests(&self) -> Vec<String> {
+        self.inner.requests()
+    }
+
+    /// What the harness asks to be allowed.
+    #[getter]
+    fn access(&self) -> PyAccessSpec {
+        PyAccessSpec {
+            inner: self.inner.access.clone(),
+        }
+    }
+
+    /// The author's own data, which the runtime reads none of.
+    #[getter]
+    fn metadata<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        map_to_py(py, &self.inner.metadata)
+    }
+
     #[getter]
     fn agents(&self) -> PyAgentsSpec {
         agents_spec(&self.inner.agents)
@@ -1749,6 +2012,12 @@ impl PyHarnessSpec {
     #[getter]
     fn tools<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         optional_names(py, self.inner.tools.as_deref())
+    }
+
+    /// The Model Context Protocol servers it asks for.
+    #[getter]
+    fn mcp<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        servers(py, &self.inner.mcp)
     }
 
     #[getter]

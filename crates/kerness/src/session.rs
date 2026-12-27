@@ -3,9 +3,10 @@
 //! [`Session::start`] transfers control to the host. [`LoopHost`] remains an
 //! adapter for callers driving an [`OrchestratorLoop`] directly.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Map, Value};
@@ -13,46 +14,50 @@ use serde_json::{json, Map, Value};
 use crate::access::{AccessManager, AccessPolicy};
 use crate::agent::{Agent, AgentDefaults};
 use crate::agent_runtime::AgentRunner;
+use crate::assets;
 use crate::channel::{Channel, ConsoleChannel};
-use crate::compaction::{compact, estimate_tokens, summary_request};
+use crate::compaction::{compact, estimate_tokens, estimate_turns, summary_request};
 use crate::context::ContextSource;
 use crate::conversation::{ChatMessage, Conversation, Message, Turn};
 use crate::error::{Error, Result};
 use crate::exec;
 use crate::gameplan::{load_gameplan, GameplanConfig};
-use crate::harness::{validate_harness, Permitted};
+use crate::harness::{validate_harness, LoopSpec, Permitted, DEFAULT_MAX_ROUNDS};
 use crate::logging;
+use crate::mcp::{Client, McpServer};
 use crate::memory::{FileMemory, MemoryFilter, MemoryStore};
 use crate::orchestrator::{LoopHost, OrchestratorLoop};
 use crate::persona::{load_persona, resolve_persona_path};
 use crate::prompting::PromptAssembler;
-use crate::provider::{Provider, ReasoningEffort};
+use crate::provider::{connect, fallback_model, Provider, ReasoningEffort, MODEL_VARIABLE};
 use crate::pyfmt;
 use crate::role::{load_role, role_file};
 use crate::sessionfile::{
     check_identity, identity_for, load_snapshot, save_snapshot, SessionSnapshot,
 };
-use crate::skill::loader::{load_skill, SkillConfig};
+use crate::skill::loader::{load_skill_from, SkillConfig};
 use crate::skill::runtime::{
     admit_required, apply_gate, format_skills_index, GrantPaths, SkillActivation, SkillRegistry,
     SkillsFor, SKILL_TOOL_NAME,
 };
-use crate::tooling::{Arguments, ToolHandler, ToolSpec};
+use crate::stream::pause;
+use crate::tooling::{plain_name, Arguments, ToolHandler, ToolSpec, MAX_TOOL_NAME};
 use crate::toolkit::{resolve, ToolDispatcher, ToolsFor};
 use crate::toolschema::{tool_schemas, ToolDialect};
-use crate::utils::parse_memory_markers;
+use crate::utils::{lock, parse_memory_markers};
 
 mod capabilities;
-mod outcome;
 mod run;
+mod tools;
 
+pub use crate::outcome::{ResultDiagnostics, ResultIssue, ResultValidation};
 pub use capabilities::{
     ContextToolHandler, ContextToolSpec, PreflightAction, ToolContext, ToolIdentity,
 };
-pub use outcome::{ResultDiagnostics, ResultIssue, ResultValidation};
 pub use run::{
-    ApprovalMode, ApprovalRequest, EventSink, RunControl, RunEvent, RunEventKind, RunInput,
-    RunMode, RunOptions, RunOutcome, RunReason, SessionRun, StepOutcome, WaitReason,
+    ApprovalMode, ApprovalRequest, EventSink, RunControl, RunDelta, RunDeltaSink, RunEvent,
+    RunEventKind, RunInput, RunMode, RunOptions, RunOutcome, RunReason, SessionRun, StepOutcome,
+    WaitReason,
 };
 
 /// Default ceiling on one request, in estimated tokens.
@@ -65,12 +70,13 @@ pub use run::{
 /// has no entry at all for `CustomProvider`.
 pub const DEFAULT_MAX_CONTEXT_TOKENS: usize = 256_000;
 
-/// How much of the estimated allowance the conversation is compacted to after a
-/// provider refuses a request for being too long.
+/// How much of itself the conversation is compacted to after a provider refuses
+/// a request for being too long.
 ///
 /// The estimate said the request fit and the provider says it did not, so the
-/// retry cannot be measured against the same figure — it would find nothing to
-/// do. Half is the same step [`COMPACT_TO_FRACTION`](crate::compaction::COMPACT_TO_FRACTION)
+/// retry cannot be measured against the same figure. It is measured against
+/// what was refused: a model that holds an eighth of what the session was told
+/// would refuse half of that figure as well. Half is the same step [`COMPACT_TO_FRACTION`](crate::compaction::COMPACT_TO_FRACTION)
 /// takes for the same reason: big enough that one retry is likely to be the only
 /// one, small enough not to throw the conversation away over a heuristic that
 /// was slightly off.
@@ -93,8 +99,10 @@ pub struct SessionResult {
     /// The phase the session was in when it stopped; `""` when the harness
     /// declared none.
     pub phase_reached: String,
-    /// Why the loop stopped: `keyword`, `phases_complete`, `max_rounds`,
-    /// `max_turns`, or `forced`.
+    /// Why the loop stopped: `keyword`, `phases_complete`, `rounds_complete`,
+    /// `max_rounds`, `max_turns`, or `forced`, and `host_finished` where a host
+    /// brought the result. Empty when the run was stopped before that, for the
+    /// [`RunReason`] in its [`RunOutcome`].
     pub end_reason: String,
 }
 
@@ -109,23 +117,32 @@ impl SessionResult {
 /// toolkit and access manager at construction; agent defaults resolve at start.
 #[derive(Clone)]
 pub struct SessionConfig {
-    /// Gameplan name or path.
+    /// The harness: the name of a built-in one, the path of a file, or the text
+    /// itself. See [`load_gameplan`].
     pub gameplan: String,
     /// The topic or question for the session.
     pub topic: String,
-    /// Backend for agents that bring none of their own.
+    /// Backend for agents that bring none of their own. `None` connects each
+    /// of them to the one its model names: see [`SessionConfig::model`].
     pub provider: Option<Arc<dyn Provider>>,
-    /// Model for agents that name none of their own.
+    /// Model for agents that name none of their own. `None` takes the harness
+    /// file's `model`, and then the one in
+    /// [`$KERNESS_MODEL`](crate::provider::MODEL_VARIABLE).
     ///
-    /// Read as a model on [`SessionConfig::provider`], so an agent that brings
-    /// its own provider does not inherit it — that agent must name its own
-    /// model. See [`Agent::inherit`].
+    /// With a [`SessionConfig::provider`] it is that provider's name for the
+    /// model, passed on as written. An agent that brings its own provider does
+    /// not inherit it and must name its own: see [`Agent::inherit`]. Without
+    /// one it says who serves it, as in `anthropic/claude-opus-5-6`, and the key
+    /// comes from the environment: see [`connect`].
     pub model: Option<String>,
-    /// How hard agents that ask for no level of their own should think.
-    pub reasoning_effort: ReasoningEffort,
-    /// Persona for agents that bring none of their own. `None` pins none.
+    /// How hard agents that ask for no level of their own should think. `None`
+    /// takes the harness file's `reasoning_effort`, and then the default.
+    pub reasoning_effort: Option<ReasoningEffort>,
+    /// Persona for agents that bring none of their own. `None` takes the
+    /// harness file's `persona`, which may pin none either.
     pub persona: Option<String>,
-    /// Language for agents that name none of their own. `None` pins none.
+    /// Language for agents that name none of their own. `None` takes the
+    /// harness file's `language`, which may pin none either.
     pub language: Option<String>,
     /// Where output goes while the run is in progress.
     pub channel: Option<Arc<dyn Channel>>,
@@ -133,8 +150,10 @@ pub struct SessionConfig {
     ///
     /// Under the default store this is the path to a `.md` file, and the file
     /// is yours: it is free-form prose, it is read as empty when absent, and
-    /// nothing is created or templated on your behalf. Under another store it
-    /// is whatever that store names a collection by.
+    /// nothing is created or templated on your behalf. An empty string is a
+    /// session that keeps no memory, where only an agent with a memory of its
+    /// own is offered any tools for it. Under another store the scope is
+    /// whatever that store names a collection by.
     pub memory: String,
     /// Where memory is kept, or `None` for [`FileMemory`] — a Markdown file per
     /// scope, which is what a session does when the caller says nothing.
@@ -160,6 +179,15 @@ pub struct SessionConfig {
     pub max_context_tokens: usize,
     /// Policy for running commands and reading files.
     pub access_policy: Option<AccessPolicy>,
+    /// Whether the harness file gets what its `access:` block asks for.
+    ///
+    /// Off by default. The file was written by its author and the commands run
+    /// on the caller's machine, so it is the caller who has to say yes: here, or
+    /// with an [`access_policy`](SessionConfig::access_policy) that spells out
+    /// what is allowed instead. With neither, a session whose harness asks for
+    /// something is refused, and the error says what it asked for. With both,
+    /// the request is granted on top of the policy.
+    pub trust_harness: bool,
     /// Enforced participant-round limit. `None` takes the gameplan's
     /// `loop.max_rounds`; zero skips directly to closing.
     pub max_rounds: Option<i64>,
@@ -168,7 +196,7 @@ pub struct SessionConfig {
     pub max_turns: Option<i64>,
     /// Max tool-call followup iterations per reply; `None` is unlimited.
     pub max_tool_iterations: Option<u32>,
-    /// Delay between agent turns.
+    /// Pause after each turn, for a reader following along. None by default.
     pub turn_delay: Duration,
     /// Whether agents should show reasoning.
     pub show_reasoning: Option<bool>,
@@ -196,7 +224,7 @@ impl Default for SessionConfig {
             topic: String::new(),
             provider: None,
             model: None,
-            reasoning_effort: ReasoningEffort::default(),
+            reasoning_effort: None,
             persona: None,
             language: None,
             channel: None,
@@ -207,10 +235,11 @@ impl Default for SessionConfig {
             session_file: None,
             max_context_tokens: DEFAULT_MAX_CONTEXT_TOKENS,
             access_policy: None,
+            trust_harness: false,
             max_rounds: None,
             max_turns: None,
             max_tool_iterations: None,
-            turn_delay: Duration::from_secs(1),
+            turn_delay: Duration::ZERO,
             show_reasoning: None,
             system_prompt: None,
             orchestrator_retries: None,
@@ -231,6 +260,9 @@ pub struct Memories {
     pub store: Arc<dyn MemoryStore>,
     pub session_scope: String,
     pub agent_scopes: HashMap<String, String>,
+    /// The agents that read their memory and never write it, because a file
+    /// nobody trusts picked the place.
+    closed: HashSet<String>,
 }
 
 impl Memories {
@@ -253,6 +285,7 @@ impl Memories {
                 scopes.push(scope);
             }
         }
+        scopes.retain(|scope| self.store.keeps(scope));
         scopes
     }
 }
@@ -274,6 +307,10 @@ fn remember(
     agent_name: &str,
     note: &str,
 ) -> Result<bool> {
+    if !takes_notes(memories, agent_name) {
+        return Ok(false);
+    }
+    let (store, scope) = store_for(memories, agent_name);
     let note = match filter {
         Some(filter) => match filter.filter(note, agent_name) {
             Some(note) => note,
@@ -281,7 +318,6 @@ fn remember(
         },
         None => note.to_string(),
     };
-    let (store, scope) = store_for(memories, agent_name);
     store.append(&scope, &note)?;
     Ok(true)
 }
@@ -304,6 +340,9 @@ fn revise_memory(
     old: &str,
     new: &str,
 ) -> Result<bool> {
+    if !takes_notes(memories, agent_name) {
+        return Ok(false);
+    }
     let new = match (new.trim().is_empty(), filter) {
         (false, Some(filter)) => match filter.filter(new, agent_name) {
             Some(new) => new,
@@ -314,6 +353,12 @@ fn revise_memory(
     let (store, scope) = store_for(memories, agent_name);
     store.revise(&scope, old, &new)?;
     Ok(true)
+}
+
+/// Whether anything *agent_name* writes down is kept.
+fn takes_notes(memories: &Mutex<Memories>, agent_name: &str) -> bool {
+    let memories = lock(memories);
+    memories.store.keeps(memories.scope_for(agent_name)) && !memories.closed.contains(agent_name)
 }
 
 /// The store and the scope *agent_name* addresses it by, taken together.
@@ -367,13 +412,9 @@ struct Shared {
     context_cache: Mutex<HashMap<String, Vec<(String, String)>>>,
     /// Filter over what agents write to memory; `None` stores notes as written.
     memory_filter: Option<Arc<dyn MemoryFilter>>,
-}
-
-/// Recover access to session state after a lock holder unwinds.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    /// Whether anybody can say yes to a command the policy does not list. The
+    /// run settles it, because approval can come from outside the policy.
+    approvable: AtomicBool,
 }
 
 impl Shared {
@@ -397,6 +438,9 @@ impl Shared {
     /// they do not abort the agent's turn.
     fn memory_text(&self, agent_name: &str) -> String {
         let (store, scope) = store_for(&self.memories, agent_name);
+        if !store.keeps(&scope) {
+            return String::new();
+        }
         match store.read(&scope) {
             Ok(text) => text,
             Err(err) => {
@@ -404,6 +448,17 @@ impl Shared {
                 String::new()
             }
         }
+    }
+
+    /// Whether *agent_name* has a memory at all.
+    fn remembers(&self, agent_name: &str) -> bool {
+        let (store, scope) = store_for(&self.memories, agent_name);
+        store.keeps(&scope)
+    }
+
+    /// Whether *agent_name* can add to its memory.
+    fn takes_notes(&self, agent_name: &str) -> bool {
+        self.memory_write && takes_notes(&self.memories, agent_name)
     }
 
     /// How old an agent's memory is, in whole days.
@@ -435,7 +490,9 @@ impl Shared {
 
     /// The tools callable right now.
     ///
-    /// Five steps, applied in order, and the order matters:
+    /// Built-in tools that could only refuse this agent are left out from the
+    /// start — see [`tools::usable`]. Then five steps, applied in order, and
+    /// the order matters:
     ///
     /// 1. The harness narrows the registered set. Before `run()` resolves it
     ///    this is every registered tool; after, it is the permitted set.
@@ -455,11 +512,19 @@ impl Shared {
     /// excluded is neither advertised to the model nor callable if it asks
     /// anyway — and the same holds for a tool an active skill gated out.
     fn active_tools(&self) -> Vec<ToolSpec> {
-        let registered = lock(&self.tools);
+        let turn_agent = lock(&self.turn_agent).clone();
+        let actor = turn_agent.as_deref().unwrap_or_default();
+        let registered = tools::usable(
+            lock(&self.tools).clone(),
+            &lock(&self.access),
+            self.approvable.load(Ordering::Acquire),
+            self.remembers(actor),
+            self.takes_notes(actor),
+            actor,
+        );
         let tools = resolve(&registered, lock(&self.allowed_tools).as_deref());
         let tools = {
             let declared = lock(&self.agent_tools);
-            let turn_agent = lock(&self.turn_agent);
             let names = turn_agent.as_deref().and_then(|name| declared.get(name));
             resolve(&tools, names.map(Vec::as_slice))
         };
@@ -487,6 +552,7 @@ impl Shared {
     /// permitted tool set are all resolved during `run()` — an assembler
     /// captured at construction would close over the wrong ones.
     fn prompts(&self) -> PromptAssembler<'_> {
+        let actor = lock(&self.turn_agent).clone().unwrap_or_default();
         PromptAssembler::new(
             |agent: &Agent| format_skills_index(&self.skills_for(&agent.name)),
             |agent: &Agent| self.memory_text(&agent.name),
@@ -494,22 +560,35 @@ impl Shared {
             self.show_reasoning,
         )
         .with_dialect(|agent: &Agent| self.dialect_for(agent))
-        .with_memory_writable(self.memory_write)
+        .with_memory_writable(self.takes_notes(&actor))
         .with_memory_age(|agent: &Agent| self.memory_age(&agent.name))
         .with_context(|agent: &Agent| self.context_for(&agent.name))
+        .with_workspace(|agent: &Agent| {
+            tools::workspace_block(
+                &self.active_tools(),
+                &lock(&self.access),
+                self.approvable.load(Ordering::Acquire),
+                &agent.name,
+            )
+        })
     }
 }
 
-/// Orchestrates a multi-agent collaboration session.
+/// One harness at work: the agents seated in it, their tools, and the record of
+/// what they said.
 ///
-/// The orchestrator LLM routes participant turns and may request early phase
-/// changes or termination; the loop also enforces and auto-advances gameplan
-/// phase, round, and turn limits. The gameplan `.md` is injected into the
-/// orchestrator's system prompt as its instruction manual.
+/// Where an orchestrator is seated, that LLM routes participant turns and may
+/// request early phase changes or termination, and the gameplan's Markdown body
+/// is its instruction manual. Where none is, the session calls on the
+/// participants itself, in the order the phases give, and the body is what every
+/// one of them works from. Either way the loop enforces and auto-advances the
+/// gameplan's phase, round, and turn limits.
 pub struct Session {
     gameplan: GameplanConfig,
     topic: String,
-    max_rounds: i64,
+    /// What the caller or the gameplan declared. `None` leaves it to the shape
+    /// of the session, which is only known once the agents are.
+    max_rounds: Option<i64>,
     max_turns: Option<i64>,
     max_tool_iterations: Option<u32>,
     orchestrator_retries: Option<i64>,
@@ -518,8 +597,12 @@ pub struct Session {
     /// What each agent takes for the options it leaves unset. Applied once by
     /// [`Session::resolve_agents`] at the top of the run.
     defaults: AgentDefaults,
+    trust_harness: bool,
     tool_results_in_history: bool,
     max_context_tokens: usize,
+    /// What a model has refused as too long, in estimated tokens, by the names of
+    /// its provider and itself.
+    refused: HashMap<(String, String), usize>,
     session_file: Option<String>,
     compactions: i64,
 
@@ -540,27 +623,35 @@ pub struct Session {
     /// adapter's saves. The owned run checkpoints its live scheduler directly.
     loop_position: Map<String, Value>,
     contextual_tools: HashMap<String, Arc<dyn ContextToolHandler>>,
+    /// The MCP servers the caller added.
+    servers: Vec<McpServer>,
+    /// The tools of each server that is connected, by its name.
+    connected: Vec<(String, Vec<String>)>,
+    /// Whether this only finds out what a run would be like.
+    rehearsing: bool,
     store_open: bool,
     prepared_prompts: HashMap<String, String>,
+    /// The context sources this run may read, for asking them again.
+    permitted_context: Vec<String>,
 }
 
 impl Session {
     /// Load the gameplan and build the session it describes.
     pub fn new(config: SessionConfig) -> Result<Self> {
         let gameplan = load_gameplan(&config.gameplan)?;
-        let max_rounds = config.max_rounds.unwrap_or_else(|| gameplan.max_rounds());
+        let max_rounds = config.max_rounds.or(gameplan.harness.loop_spec.max_rounds);
 
         let channel: Arc<dyn Channel> = config
             .channel
             .unwrap_or_else(|| Arc::new(ConsoleChannel::default()));
-        // `AccessPolicy::new()`, not `default()`: the two differ on
-        // `trust_skill_bundles`, and a session that silently stopped granting
-        // bundle paths would break skills with no diagnostic.
-        let policy = match config.access_policy {
-            Some(policy) => policy,
-            None => AccessPolicy::new(),
-        };
-        let manager = AccessManager::new(policy);
+        let policy = settle_access(
+            config.access_policy,
+            &gameplan,
+            config.trust_harness,
+            config.memory_write,
+        )?;
+        let approvable = policy.approve_prompt.is_some();
+        let mut manager = AccessManager::new(policy);
         let store: Arc<dyn MemoryStore> = config
             .memory_store
             .unwrap_or_else(|| Arc::new(FileMemory::new()));
@@ -569,28 +660,35 @@ impl Session {
         // sit outside it would confine only the half of the run that goes
         // through a tool. Checked here so a misplaced path fails at
         // construction rather than on the first write, mid-turn.
-        //
-        // The store names the file, because only it knows whether the scope is
-        // one. A store keeping nothing on disk answers `None` and is checked
-        // against nothing, exactly as a channel writing no file is.
-        if let Some(path) = store.path(&config.memory) {
-            manager.check_path("The memory file", &path.display().to_string(), "")?;
-        }
-        if let Some(session_file) = &config.session_file {
-            manager.check_path("The session file", session_file, "")?;
-        }
+        let memory = memory_scope(
+            &mut manager,
+            store.as_ref(),
+            &config.memory,
+            "The memory file",
+            "",
+        )?;
+        let session_file = config
+            .session_file
+            .map(|path| manager.own_file("The session file", &path, ""))
+            .transpose()?;
         for path in channel.paths() {
-            manager.check_path(
+            // A channel opens its file by itself, from this process's directory.
+            manager.own_file(
                 &format!("The {} destination", channel.type_name()),
-                &path.display().to_string(),
+                &absolute(&path).display().to_string(),
                 "",
             )?;
+        }
+        // The harness file says what agents may do, so none of them edits it.
+        if !gameplan.path.is_empty() {
+            manager.protect(Path::new(&gameplan.path));
         }
         let access = Arc::new(Mutex::new(manager));
         let memories = Arc::new(Mutex::new(Memories {
             store,
-            session_scope: config.memory,
+            session_scope: memory,
             agent_scopes: HashMap::new(),
+            closed: HashSet::new(),
         }));
         let skills_cache: Arc<Mutex<HashMap<String, Vec<SkillConfig>>>> =
             Arc::new(Mutex::new(HashMap::new()));
@@ -612,7 +710,7 @@ impl Session {
 
         let memory_filter = config.memory_filter;
         let shared = Arc::new(Shared {
-            tools: Mutex::new(default_tools(
+            tools: Mutex::new(tools::default_tools(
                 &access,
                 &memories,
                 &channel,
@@ -633,30 +731,45 @@ impl Session {
             skills_registry: SkillRegistry::new(skills_for, Some(grant_paths)),
             context_cache: Mutex::new(HashMap::new()),
             memory_filter,
+            approvable: AtomicBool::new(approvable),
         });
         let dispatcher = ToolDispatcher::new({
             let shared = Arc::clone(&shared);
             Arc::new(move || shared.active_tools()) as ToolsFor
         });
 
+        // The file speaks for itself where the caller said nothing.
+        let harness = &gameplan.harness;
+        let topic = if config.topic.trim().is_empty() {
+            harness.topic.clone().unwrap_or_default()
+        } else {
+            config.topic
+        };
+        let defaults = AgentDefaults {
+            model: config.model.or_else(|| harness.model.clone()),
+            reasoning_effort: config
+                .reasoning_effort
+                .or(harness.reasoning_effort)
+                .unwrap_or_default(),
+            persona: config.persona.or_else(|| harness.persona.clone()),
+            language: config.language.or_else(|| harness.language.clone()),
+        };
+
         Ok(Session {
             gameplan,
-            topic: config.topic,
+            topic,
             max_rounds,
             max_turns: config.max_turns,
             max_tool_iterations: config.max_tool_iterations,
             orchestrator_retries: config.orchestrator_retries,
             turn_delay: config.turn_delay,
             system_prompt: config.system_prompt,
-            defaults: AgentDefaults {
-                model: config.model,
-                reasoning_effort: config.reasoning_effort,
-                persona: config.persona,
-                language: config.language,
-            },
+            defaults,
+            trust_harness: config.trust_harness,
             tool_results_in_history: config.tool_results_in_history,
             max_context_tokens: config.max_context_tokens,
-            session_file: config.session_file,
+            refused: HashMap::new(),
+            session_file,
             compactions: 0,
             agents: Vec::new(),
             skills: Vec::new(),
@@ -668,8 +781,12 @@ impl Session {
             identity: Map::new(),
             loop_position: Map::new(),
             contextual_tools: HashMap::new(),
+            servers: Vec::new(),
+            connected: Vec::new(),
+            rehearsing: false,
             store_open: false,
             prepared_prompts: HashMap::new(),
+            permitted_context: Vec::new(),
         })
     }
 
@@ -683,10 +800,7 @@ impl Session {
 
     /// Replace the allowed command regex patterns.
     pub fn set_exec(&mut self, patterns: Vec<String>) {
-        let mut manager = lock(&self.shared.access);
-        let mut policy = manager.policy().clone();
-        policy.allowed_command_patterns = patterns;
-        *manager = AccessManager::new(policy);
+        lock(&self.shared.access).set_command_patterns(patterns);
     }
 
     /// The session-level memory, read through the store.
@@ -704,14 +818,26 @@ impl Session {
         Arc::clone(&self.shared.memories)
     }
 
-    /// The rounds limit in force, after the gameplan's default is applied.
+    /// The rounds limit in force: the caller's, the gameplan's, or the default
+    /// for a harness that declares neither.
     pub fn max_rounds(&self) -> i64 {
-        self.max_rounds
+        self.max_rounds.unwrap_or(DEFAULT_MAX_ROUNDS)
     }
 
     /// The agents registered so far.
     pub fn agents(&self) -> &[Agent] {
         &self.agents
+    }
+
+    /// The cast this harness brings: the agents its file declares under `team:`,
+    /// or one agent named after it where it asks for nobody in particular.
+    ///
+    /// They are seated when the run starts and nobody has been added. To change
+    /// one of them, or to add somebody to them, take the list from here and add
+    /// what should work to the session: adding anyone leaves the rest of the
+    /// cast to the caller.
+    pub fn team(&self) -> Vec<Agent> {
+        self.gameplan.team()
     }
 
     /// Add an agent to the session, seated by the role it named.
@@ -736,7 +862,7 @@ impl Session {
     /// and [`Error::Session`] when the role seats a second orchestrator.
     pub fn add_agent(&mut self, agent: Agent) -> Result<&mut Self> {
         let mut agent = agent;
-        let search: Vec<PathBuf> = self.gameplan.directory().into_iter().collect();
+        let search = self.beside_the_harness();
         if let Some(spec) = agent.role.clone() {
             // Naming the agent matters — the loader knows the path but not who
             // asked for it, and "which agent?" is the first question a caller
@@ -749,7 +875,7 @@ impl Session {
             })?;
             if let Some(path) = found {
                 agent.position = load_role(&path.display().to_string(), &[])?.position;
-                agent.role = Some(absolute(&path).display().to_string());
+                agent.role = Some(pinned(&path).display().to_string());
             }
         }
         if agent.is_orchestrator() {
@@ -770,7 +896,7 @@ impl Session {
     /// Inheriting agents see its index entry and load its body through the
     /// `Skill` tool.
     pub fn add_skill(&mut self, name: &str) -> Result<&mut Self> {
-        let skill = load_skill(name)?;
+        let skill = load_skill_from(name, &self.beside_the_harness())?;
         self.skills.push(skill);
         Ok(self)
     }
@@ -781,7 +907,8 @@ impl Session {
     ///
     /// [`Error::Session`] when *name* is the reserved `Skill` tool, which the
     /// runtime builds per agent — shadowing it would disable skill loading with
-    /// no diagnostic — or when a tool of that name is already registered.
+    /// no diagnostic — or when a tool of that name is already registered, or when
+    /// it is one that no provider would take.
     pub fn add_tool(
         &mut self,
         name: &str,
@@ -799,6 +926,12 @@ impl Session {
             return Err(Error::session(format!(
                 "'{SKILL_TOOL_NAME}' is a reserved tool name — the runtime \
                  builds it per agent for skill loading. Choose another name."
+            )));
+        }
+        if name.is_empty() || name.len() > MAX_TOOL_NAME || name != plain_name(name) {
+            return Err(Error::session(format!(
+                "A tool cannot be named '{name}'. Providers take letters, digits, \
+                 '_' and '-', and no more than {MAX_TOOL_NAME} of them."
             )));
         }
         let mut tools = lock(&self.shared.tools);
@@ -831,6 +964,38 @@ impl Session {
         )?;
         self.contextual_tools.insert(name, tool.handler);
         Ok(self)
+    }
+
+    /// Take tools from a Model Context Protocol server.
+    ///
+    /// It is started when a run is, together with those the harness file names,
+    /// and what it offers is registered then: each of its tools as
+    /// `{server}_{tool}`. In a list of tools the server's name stands for all of
+    /// them. It stays until the session and its runs are gone.
+    ///
+    /// One of the same name as a server in the harness file takes its place,
+    /// which is how a caller gives a harness it does not trust a server it does.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Session`] when it is not clear what to start, or when a server of
+    /// that name was added already.
+    pub fn add_mcp_server(&mut self, server: McpServer) -> Result<&mut Self> {
+        server.check()?;
+        if self.servers.iter().any(|known| known.name == server.name) {
+            return Err(Error::session(format!(
+                "An MCP server named '{}' is already added. Their names must be unique.",
+                server.name
+            )));
+        }
+        self.servers.push(server);
+        Ok(self)
+    }
+
+    /// Prepare to find out what a run would be like, without starting anything a
+    /// harness names.
+    pub(crate) fn rehearse(&mut self) {
+        self.rehearsing = true;
     }
 
     /// Register standing background text for agents to read.
@@ -873,7 +1038,7 @@ impl Session {
         timeout: Option<Duration>,
         actor: &str,
     ) -> Result<String> {
-        run_and_log(
+        tools::run_and_log(
             &self.shared.access,
             self.shared.channel.as_ref(),
             command,
@@ -881,6 +1046,7 @@ impl Session {
             timeout,
             actor,
         )
+        .map(|output| output.stdout)
     }
 
     /// Read a file with access control.
@@ -899,7 +1065,7 @@ impl Session {
     /// Returns the committed result or the original error when execution fails.
     pub fn run(&mut self) -> Result<SessionResult> {
         let mut run = SessionRun::new(self.run_copy(), RunOptions::legacy(), true)?;
-        let finished = run.run_to_completion();
+        let finished = run.run();
         *self = run.session.run_copy();
         match finished? {
             RunOutcome {
@@ -928,8 +1094,10 @@ impl Session {
             turn_delay: self.turn_delay,
             system_prompt: self.system_prompt.clone(),
             defaults: self.defaults.clone(),
+            trust_harness: self.trust_harness,
             tool_results_in_history: self.tool_results_in_history,
             max_context_tokens: self.max_context_tokens,
+            refused: self.refused.clone(),
             session_file: self.session_file.clone(),
             compactions: self.compactions,
             agents: self.agents.clone(),
@@ -945,27 +1113,39 @@ impl Session {
             identity: self.identity.clone(),
             loop_position: self.loop_position.clone(),
             contextual_tools: self.contextual_tools.clone(),
+            servers: self.servers.clone(),
+            connected: self.connected.clone(),
+            rehearsing: self.rehearsing,
             store_open: false,
             prepared_prompts: self.prepared_prompts.clone(),
+            permitted_context: self.permitted_context.clone(),
         }
     }
 
-    fn prepare(&mut self, mode: RunMode, legacy: bool) -> Result<OrchestratorLoop> {
-        let missing: Vec<&str> = self
-            .agents
-            .iter()
-            .filter(|agent| agent.provider.is_none())
-            .map(|agent| agent.name.as_str())
-            .collect();
-        if self.shared.provider.is_none() && !missing.is_empty() {
-            return Err(Error::session(format!(
-                "No provider configured. Either pass a provider to Session() \
-                 or set a provider on each agent. Missing: {}",
-                missing.join(", ")
-            )));
+    /// Seat the cast the harness brings, where the caller added nobody.
+    fn seat(&mut self) -> Result<()> {
+        if !self.agents.is_empty() {
+            return Ok(());
         }
+        for agent in self.team() {
+            self.add_agent(agent)?;
+        }
+        Ok(())
+    }
+
+    fn prepare(
+        &mut self,
+        mode: RunMode,
+        legacy: bool,
+        control: &RunControl,
+    ) -> Result<OrchestratorLoop> {
+        let mut harness = self.gameplan.harness.clone();
+        self.seat()?;
         if self.topic.is_empty() {
-            return Err(Error::session("No topic set."));
+            return Err(Error::session(
+                "No topic set. Say what the session is to work on, or put it in the harness \
+                 file under 'topic'.",
+            ));
         }
         self.resolve_agents()?;
         self.check_tool_history_dialect()?;
@@ -977,32 +1157,36 @@ impl Session {
             .map(|agent| agent.name.clone())
             .collect();
         if participants.is_empty() {
-            return Err(Error::session(
-                "No participant agents added. Add at least one.",
-            ));
+            let hint = if harness.team.is_empty() {
+                ""
+            } else {
+                " The harness file's own team is seated only when nobody is added; \
+                 session.team() returns it."
+            };
+            return Err(Error::session(format!(
+                "No participant agents added. Add at least one.{hint}"
+            )));
         }
-        let orchestrator = match self.agents.iter().find(|agent| agent.is_orchestrator()) {
-            Some(agent) => agent.name.clone(),
-            None if mode == RunMode::HostDriven => String::new(),
-            None => {
-                return Err(Error::session(
-                    "No orchestrator agent added. The session loop is \
-                     orchestrator-driven, so one is required even when the \
-                     gameplan declares 'agents.orchestrator: false'. Add an \
-                     agent whose role is 'orchestrator'.",
-                ))
-            }
-        };
+        let orchestrator = self
+            .agents
+            .iter()
+            .find(|agent| agent.is_orchestrator())
+            .map(|agent| agent.name.clone())
+            .unwrap_or_default();
+
+        // Last of what can go wrong by itself, because it takes the longest.
+        self.connect_servers(control)?;
+        harness.tools = harness.tools.map(|names| self.spelled_out(&names));
 
         // The harness decides whether this configuration is legal — role
         // requirements, participant count, and tool resolution all at once.
-        let harness = self.gameplan.harness.clone();
         let registered: Vec<String> = lock(&self.shared.tools)
             .iter()
             .map(|tool| tool.name.clone())
             .collect();
         let registered_context: Vec<String> =
             self.context.iter().map(|(name, _)| name.clone()).collect();
+        self.check_builtin_tools(&registered)?;
         let permitted = validate_harness(
             &harness,
             &participants,
@@ -1012,12 +1196,13 @@ impl Session {
         )?;
         let Permitted { tools, context } = permitted;
         self.resolve_agent_tools(&tools)?;
-        *lock(&self.shared.allowed_tools) = Some(tools);
+        *lock(&self.shared.allowed_tools) = Some(tools.clone());
 
         // Render the permitted sources once per agent, here rather than per
         // prompt: a source that walks a tree would otherwise pay for it several
         // times a turn, and one that fails would do so mid-run.
-        self.resolve_context(&context)?;
+        self.permitted_context = context;
+        self.refresh_context()?;
 
         // Personas resolve here, before a single provider call, for the same
         // reason tools and skills do: a configuration error should cost
@@ -1028,16 +1213,56 @@ impl Session {
         // prompt; bodies travel through the `Skill` tool.
         let mut cache = HashMap::new();
         for agent in &self.agents {
-            cache.insert(agent.name.clone(), self.resolve_agent_skills(agent)?);
+            let mut skills = self.resolve_agent_skills(agent)?;
+            for skill in &mut skills {
+                skill.requires_tools = self.spelled_out(&skill.requires_tools);
+                let allowed = skill.allowed_tools.take();
+                skill.allowed_tools = allowed.map(|names| self.spelled_out(&names));
+            }
+            cache.insert(agent.name.clone(), skills);
         }
         check_required_tools(&cache, &registered)?;
+        self.check_left_out(&registered, &tools, &cache);
         *lock(&self.shared.skills_cache) = cache;
 
+        let mut loop_spec = harness.loop_spec.clone();
+        loop_spec.max_rounds = self.max_rounds;
+        if loop_spec.max_rounds.is_none()
+            && loop_spec.phases.is_empty()
+            && orchestrator.is_empty()
+            && participants.len() == 1
+        {
+            loop_spec.max_rounds = Some(1);
+        }
+
+        // The gameplan's body is the orchestrator's manual. With nobody to read
+        // it to the others, it is every participant's.
+        let mut brief = String::new();
+        if orchestrator.is_empty() {
+            if mode == RunMode::Automatic {
+                brief = running_order(&loop_spec, &participants);
+            }
+            if !brief.is_empty() && !self.gameplan.body.is_empty() {
+                brief.push_str("\n\n");
+            }
+            brief.push_str(&self.gameplan.body);
+        }
         self.prepared_prompts.clear();
         for agent in &self.agents {
             if agent.is_participant() {
+                let mut prompt = self.participant_prompt(agent)?;
+                // A job description does not say whose it is, and everybody
+                // else in the session is going to use the name.
+                let named = prompt.contains("{bot_name}") || prompt.contains(&agent.name);
+                if self.agents.len() > 1 && !named {
+                    prompt.insert_str(0, "You are {bot_name}. ");
+                }
+                if !brief.is_empty() {
+                    prompt.push_str("\n\n");
+                    prompt.push_str(&brief);
+                }
                 self.prepared_prompts
-                    .insert(agent.name.clone(), self.participant_prompt(agent)?);
+                    .insert(agent.name.clone(), prompt.replace("{topic}", &self.topic));
             }
         }
         let orch_prompt = if orchestrator.is_empty() {
@@ -1052,30 +1277,38 @@ impl Session {
         // provider call has been paid for.
         let store = Arc::clone(&lock(&self.shared.memories).store);
         let mut agent_scopes = HashMap::new();
+        let mut closed = HashSet::new();
         for agent in &self.agents {
             let Some(scope) = &agent.memory else { continue };
-            if let Some(path) = store.path(scope) {
-                lock(&self.shared.access).check_path(
-                    &format!("The memory file for {}", agent.name),
-                    &path.display().to_string(),
-                    &agent.name,
-                )?;
+            let picked = harness
+                .team
+                .iter()
+                .any(|member| member.name == agent.name && member.memory == agent.memory);
+            if picked && !self.trust_harness {
+                closed.insert(agent.name.clone());
+                if self.shared.memory_write {
+                    logging::warning(&format!(
+                        "The harness file says where {} keeps its notes, and nobody has said \
+                         the file can be trusted, so {} reads them and adds nothing.",
+                        agent.name, agent.name
+                    ));
+                }
             }
-            agent_scopes.insert(agent.name.clone(), scope.clone());
+            let scope = memory_scope(
+                &mut lock(&self.shared.access),
+                store.as_ref(),
+                scope,
+                &format!("The memory file for {}", agent.name),
+                &agent.name,
+            )?;
+            agent_scopes.insert(agent.name.clone(), scope);
         }
-        let scopes = {
+        {
             let mut memories = lock(&self.shared.memories);
             memories.agent_scopes = agent_scopes;
-            memories
-                .scopes()
-                .into_iter()
-                .map(str::to_string)
-                .collect::<Vec<_>>()
-        };
-        self.store_open = true;
-        for scope in &scopes {
-            store.open(scope)?;
+            memories.closed = closed;
         }
+        self.open_memories()?;
 
         self.identity = identity_for(
             &self.gameplan.name,
@@ -1096,7 +1329,9 @@ impl Session {
                     .and_then(|value| value.get("kind"))
                     .and_then(Value::as_str);
                 if matches!(kind, Some("completed" | "invalid_result")) {
-                    state.retain(|key, _| key == "turn_count" || key == "phases");
+                    state.retain(|key, _| {
+                        matches!(key.as_str(), "turn_count" | "phases" | "last_said")
+                    });
                 } else if terminal.is_some_and(|value| !value.is_null()) {
                     if let Some(runtime) = state.get_mut("runtime").and_then(Value::as_object_mut) {
                         runtime.insert("terminal".into(), Value::Null);
@@ -1111,8 +1346,6 @@ impl Session {
 
         self.orch_prompt = orch_prompt;
 
-        let mut loop_spec = harness.loop_spec.clone();
-        loop_spec.max_rounds = self.max_rounds;
         let mut orchestrator_loop = OrchestratorLoop::new(loop_spec, &orchestrator, participants)
             .with_result_fields(harness.result.clone());
         if let Some(max_turns) = self.max_turns {
@@ -1127,6 +1360,180 @@ impl Session {
         }
 
         Ok(orchestrator_loop)
+    }
+
+    /// Get the tools of every MCP server: those the caller added, and those the
+    /// harness file names. A caller's own stands in for one of the same name.
+    fn connect_servers(&mut self, control: &RunControl) -> Result<()> {
+        let asked: Vec<&McpServer> = self
+            .gameplan
+            .harness
+            .mcp
+            .iter()
+            .filter(|server| self.servers.iter().all(|ours| ours.name != server.name))
+            .collect();
+        if !asked.is_empty() && !self.trust_harness {
+            let asked: Vec<String> = asked
+                .iter()
+                .map(|server| format!("  - {}", server.request()))
+                .collect();
+            return Err(Error::session(format!(
+                "The harness '{}' asks for tools that nobody has agreed to:\n{}\nSet \
+                 trust_harness to agree, or add servers of the same names with \
+                 add_mcp_server(...).",
+                self.gameplan.name,
+                asked.join("\n")
+            )));
+        }
+        let wanted: Vec<McpServer> = self
+            .servers
+            .iter()
+            .chain(asked)
+            .filter(|server| self.connected.iter().all(|(name, _)| *name != server.name))
+            .cloned()
+            .collect();
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        if self.rehearsing {
+            return self.stand_in_for(&wanted);
+        }
+
+        let mut filled = Vec::with_capacity(wanted.len());
+        for server in &wanted {
+            // A list of tools could mean either.
+            if lock(&self.shared.tools)
+                .iter()
+                .any(|tool| tool.name == server.name)
+            {
+                return Err(Error::session(format!(
+                    "'{}' is the name of a tool and of an MCP server. Rename one of them.",
+                    server.name
+                )));
+            }
+            filled.push(server.filled(&|name| self.gameplan.variable(name))?);
+        }
+        for server in &filled {
+            let notice = format!("Connecting to the MCP server {}.", server.name);
+            self.shared.channel.send_system(&notice)?;
+        }
+        // All at once, because each of them takes its time.
+        let workspace = lock(&self.shared.access).workspace_for("").to_path_buf();
+        let cancelled = || control.is_cancelled();
+        let clients: Vec<Result<Client>> = std::thread::scope(|scope| {
+            let starts: Vec<_> = filled
+                .into_iter()
+                .map(|server| scope.spawn(|| Client::connect(server, &workspace, &cancelled)))
+                .collect();
+            // Where only this thread hears that it is to stop, it has to ask.
+            while starts.iter().any(|start| !start.is_finished()) && !cancelled() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let joined = starts.into_iter().map(|start| start.join());
+            joined
+                .map(|start| start.unwrap_or_else(|_| Err(Error::session("It panicked."))))
+                .collect()
+        });
+        let problems: Vec<String> = clients
+            .iter()
+            .filter_map(|client| Some(client.as_ref().err()?.to_string()))
+            .collect();
+        if !problems.is_empty() {
+            return Err(Error::session(problems.join("\n")));
+        }
+        for client in clients.into_iter().flatten() {
+            self.register_client(client)?;
+        }
+        Ok(())
+    }
+
+    fn register_client(&mut self, client: Client) -> Result<()> {
+        for remark in &client.remarks {
+            logging::warning(remark);
+        }
+        let client = Arc::new(client);
+        for tool in &client.tools {
+            let tool = tool.clone();
+            let calling = Arc::clone(&client);
+            self.add_contextual_tool(ContextToolSpec::new(
+                tool.name.clone(),
+                tool.description.clone(),
+                tool.parameters.clone(),
+                Arc::new(move |arguments: &Arguments, context: &ToolContext| {
+                    calling.call(&tool, arguments, &|| context.is_cancelled())
+                }),
+            ))?;
+        }
+        let names = client.tools.iter().map(|tool| tool.name.clone()).collect();
+        self.connected.push((client.name().to_string(), names));
+        Ok(())
+    }
+
+    /// Register what *servers* are expected to offer, going by what is said about
+    /// them: the tools their own entry names, or those that some list counts on.
+    fn stand_in_for(&mut self, servers: &[McpServer]) -> Result<()> {
+        let mut counted_on: Vec<String> = Vec::new();
+        counted_on.extend(self.gameplan.harness.tools.iter().flatten().cloned());
+        for agent in &self.agents {
+            counted_on.extend(agent.tools.iter().flatten().cloned());
+            for skill in self.resolve_agent_skills(agent)? {
+                counted_on.extend(skill.requires_tools);
+            }
+        }
+        for server in servers {
+            let mut names: Vec<String> = Vec::new();
+            let expected: Vec<String> = match &server.tools {
+                Some(own) => own.iter().map(|own| server.tool_name(own, &[])).collect(),
+                None => counted_on
+                    .iter()
+                    .filter(|name| server.may_have(name))
+                    .cloned()
+                    .collect(),
+            };
+            for name in expected {
+                if names.contains(&name) {
+                    continue;
+                }
+                self.add_tool(
+                    &name,
+                    "What it does is only known once its server runs.",
+                    json!({"type": "object", "properties": {}}),
+                    Arc::new(|_: &Arguments, _: &str| {
+                        Err(Error::session("Its server was not started."))
+                    }),
+                )?;
+                names.push(name);
+            }
+            self.connected.push((server.name.clone(), names));
+        }
+        Ok(())
+    }
+
+    /// *names* with the tools of every MCP server in place of its name.
+    fn spelled_out(&self, names: &[String]) -> Vec<String> {
+        let mut spelled: Vec<String> = Vec::with_capacity(names.len());
+        for name in names {
+            let server = self.connected.iter().find(|(server, _)| server == name);
+            match server {
+                Some((_, tools)) => spelled.extend(tools.iter().cloned()),
+                None => spelled.push(name.clone()),
+            }
+        }
+        spelled
+    }
+
+    /// Open every scope the run remembers in.
+    fn open_memories(&mut self) -> Result<()> {
+        let (store, scopes) = {
+            let memories = lock(&self.shared.memories);
+            let scopes = memories.scopes().into_iter().map(str::to_string);
+            (Arc::clone(&memories.store), scopes.collect::<Vec<_>>())
+        };
+        self.store_open = true;
+        for scope in &scopes {
+            store.open(scope)?;
+        }
+        Ok(())
     }
 
     /// Run one agent's turn, and compact and try again if the provider says the
@@ -1172,7 +1579,7 @@ impl Session {
     ) -> Result<String> {
         self.shared.start_activation(&agent.name);
         self.fit_conversation(agent, base_prompt, 1.0)?;
-        let history = as_values(&self.conversation.render());
+        let history = as_values(&self.conversation.render(&agent.name));
 
         let provider = self.shared.provider_for(agent).ok_or_else(|| {
             Error::session(format!(
@@ -1204,18 +1611,8 @@ impl Session {
             runner = runner.with_max_tool_iterations(limit);
         }
         if mirror_exchanges {
-            runner = runner.with_record(move |message: &Value| {
-                conversation.raw(
-                    message
-                        .get("role")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default(),
-                    message
-                        .get("content")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default(),
-                );
-            });
+            runner = runner
+                .with_record(move |message: &Value| mirror(conversation, &agent.name, message));
         }
         runner.run(&history, purpose, instruction)
     }
@@ -1289,16 +1686,32 @@ impl Session {
             if agent.persona.is_some() {
                 roster.push_str(&format!(" ({})", persona_label(agent)?));
             }
+            let job = job_label(agent)?;
+            if !job.is_empty() {
+                roster.push_str(&format!(": {job}"));
+            }
         }
 
         let harness = &self.gameplan.harness;
         let spec = &harness.loop_spec;
+        // Rules about calling on participants would have an orchestrator try it
+        // where there is nobody left to call on.
+        let routes = spec.is_routed();
 
         let mut phase_block = String::new();
         if !spec.phases.is_empty() {
             let mut lines = Vec::new();
             for (index, phase) in spec.phases.iter().enumerate() {
-                let marker = if phase.rethink { " [rethink]" } else { "" };
+                let mut marker = String::new();
+                if phase.rethink {
+                    marker.push_str(" [rethink]");
+                }
+                if phase.parallel.is_some() {
+                    marker.push_str(" [parallel]");
+                }
+                if !phase.agents.is_empty() {
+                    marker.push_str(&format!(", {} only", phase.agents.join(", ")));
+                }
                 let plural = if phase.rounds == 1 { "" } else { "s" };
                 lines.push(format!(
                     "{}. {} ({} round{plural}){marker}",
@@ -1307,28 +1720,54 @@ impl Session {
                     phase.rounds
                 ));
                 if !phase.instruction.is_empty() {
-                    lines.push(format!("   Tell participants: {}", phase.instruction));
+                    let heard = if phase.parallel.is_some() {
+                        "Participants are told"
+                    } else {
+                        "Tell participants"
+                    };
+                    lines.push(format!("   {heard}: {}", phase.instruction));
+                }
+                if let Some(keyword) = phase
+                    .advance_on
+                    .as_ref()
+                    .filter(|_| phase.parallel.is_none())
+                {
+                    lines.push(format!(
+                        "   To end this one early, write {keyword} instead."
+                    ));
                 }
             }
-            phase_block = format!(
-                "Phases, in order:\n{}\n\nThe session runs these phases in order \
-                 and advances on its own: a round ends when every participant \
-                 has spoken once, and each participant is given the active \
-                 phase's instruction automatically. You will be told at each \
-                 boundary which phase is active and who has yet to speak — call \
-                 on those participants. A phase marked [rethink] asks \
-                 participants to re-examine a position they already stated; \
-                 press anyone who merely repeats themselves.\nWrite {} to end \
-                 the current phase early, before its rounds are up.\n\n",
-                lines.join("\n"),
-                spec.advance_on
-            );
+            let how = if routes {
+                let parallel = if spec.phases.iter().any(|phase| phase.parallel.is_some()) {
+                    "A phase marked [parallel] runs without you: everyone in it answers at the \
+                     same time, and you are asked again when the last of them is done.\n"
+                } else {
+                    ""
+                };
+                format!(
+                    "The session runs these phases in order and advances on its own: a round \
+                     ends when every participant has spoken once, and each participant is \
+                     given the active phase's instruction automatically. You will be told at \
+                     each boundary which phase is active and who has yet to speak — call on \
+                     those participants. A phase marked [rethink] asks participants to \
+                     re-examine a position they already stated; press anyone who merely \
+                     repeats themselves.\n{parallel}Write {} to end the current phase early, \
+                     before its rounds are up.",
+                    spec.advance_on
+                )
+            } else {
+                "The session runs these phases without you: everyone in a phase answers at the \
+                 same time, and nobody sees the others' answers before the round is over."
+                    .to_string()
+            };
+            phase_block = format!("Phases, in order:\n{}\n\n{how}\n\n", lines.join("\n"));
         }
 
         let consensus = spec.consensus_keyword();
         let end_rules: String = spec
             .terminate_on
             .iter()
+            .filter(|_| routes)
             .map(|keyword| {
                 if consensus == Some(keyword.as_str()) {
                     format!("- If consensus is reached, include {keyword} in your response\n")
@@ -1341,14 +1780,14 @@ impl Session {
         // Only a phase-less harness gets round guidance. `max_rounds` is a
         // ceiling on any single phase, so telling a phased orchestrator to "aim
         // for around 3 rounds" would contradict the phase block directly above
-        // it — `debate` declares max_rounds: 3 and phases summing to 5, and the
-        // loop will run all five. Where there are no phases the number is the
-        // real bound on the session, so it is stated.
+        // it: under max_rounds: 3, phases summing to five rounds run all five.
+        // Where there are no phases the number is the real bound on the
+        // session, so it is stated.
         let rounds_rule = if spec.phases.is_empty() {
             format!(
                 "- The session ends after {} rounds (every participant \
                  speaking once is one round)\n",
-                self.max_rounds
+                self.max_rounds()
             )
         } else {
             String::new()
@@ -1363,7 +1802,9 @@ impl Session {
         // orchestrator stops calling the roster and starts writing the missing
         // participants' contributions itself, which reads exactly like a real
         // round and is not one.
-        let flow_rules = if spec.phases.is_empty() {
+        let flow_rules = if !routes {
+            ""
+        } else if spec.phases.is_empty() {
             "- You control the flow: decide who speaks, when to move phases, \
              when to summarize, when to check consensus\n\
              - You can summarize, comment, redirect, or challenge participants \
@@ -1383,14 +1824,25 @@ impl Session {
              compose on its behalf is invention\n"
         };
 
-        let dispatch_rules = if spec.max_concurrent_agents == 1 {
-            "- Only call on ONE participant at a time".to_string()
+        let calling = format!(
+            "- To have a participant speak, mention them with @ (e.g. @{}, present your \
+             opening argument)\n\
+             - You can give them specific instructions after the @ mention",
+            participants[0]
+        );
+        let dispatch_rules = if !routes {
+            "- There is nobody to call on: you are asked once, when the last phase is done, \
+             and what you say then closes the session"
+                .to_string()
+        } else if spec.max_concurrent_agents == 1 {
+            format!("{calling}\n- Only call on ONE participant at a time")
         } else {
             let example = serde_json::json!({"parallel": [{
                 "agent": participants[0], "instruction": "Your independent task"
             }]});
             format!(
-                "- For independent tasks, assign a batch by replying with only one fenced \
+                "{calling}\n\
+                 - For independent tasks, assign a batch by replying with only one fenced \
                  kerness JSON block:\n```kerness\n{example}\n```\n\
                  - Include one entry per selected participant, in the order their results \
                  should appear. Select only participants yet to speak this round; each \
@@ -1453,28 +1905,125 @@ impl Session {
     /// an empty list opts out. Inheriting also picks up skills the harness
     /// declares — skills widen, see [`crate::harness`].
     fn resolve_agent_skills(&self, agent: &Agent) -> Result<Vec<SkillConfig>> {
+        let harness = &self.gameplan.harness;
+        let search = self.beside_the_harness();
+        // A skill the file names is as trusted as the file, so its bundled
+        // references open with everything else the caller granted.
+        let load = |name: &String, listed: &[String]| {
+            let mut skill = load_skill_from(name, &search)?;
+            skill.trusted = self.trust_harness && listed.contains(name);
+            Ok(skill)
+        };
         let Some(declared) = &agent.skills else {
             let session_names: Vec<String> =
                 self.skills.iter().map(|skill| skill.name.clone()).collect();
-            let names = self.gameplan.harness.resolve_skills(&session_names);
-            return names
+            let listed = harness.skills.as_deref().unwrap_or_default();
+            return harness
+                .resolve_skills(&session_names)
                 .iter()
                 .map(
                     |name| match self.skills.iter().find(|skill| &skill.name == name) {
                         Some(skill) => Ok(skill.clone()),
-                        None => load_skill(name),
+                        None => load(name, listed),
                     },
                 )
                 .collect();
         };
+        let listed = harness
+            .team
+            .iter()
+            .find(|member| member.name == agent.name)
+            .and_then(|member| member.skills.as_deref())
+            .unwrap_or_default();
         let mut resolved: Vec<SkillConfig> = Vec::new();
         for name in declared {
-            let skill = load_skill(name)?;
+            let skill = load(name, listed)?;
             if !resolved.iter().any(|seen| seen.name == skill.name) {
                 resolved.push(skill);
             }
         }
         Ok(resolved)
+    }
+
+    /// Where the files a harness names are looked for besides the working
+    /// directory: next to it, so a harness and its roles, personas and skills
+    /// can be kept in one directory and run from another.
+    fn beside_the_harness(&self) -> Vec<PathBuf> {
+        self.gameplan.directory().into_iter().collect()
+    }
+
+    /// Say so when a tool list counts on a built-in tool the policy leaves
+    /// nothing to do.
+    fn check_builtin_tools(&self, registered: &[String]) -> Result<()> {
+        let harness = &self.gameplan.harness;
+        let declared = [(
+            format!("Gameplan '{}'", self.gameplan.name),
+            harness.tools.as_deref().unwrap_or_default(),
+        )]
+        .into_iter()
+        .chain(self.agents.iter().map(|agent| {
+            let tools = agent.tools.as_deref().unwrap_or_default();
+            (format!("Agent '{}'", agent.name), tools)
+        }));
+        let idle = !self.shared.approvable.load(Ordering::Acquire)
+            && lock(&self.shared.access).command_list().is_empty();
+        let forgets = {
+            let memories = lock(&self.shared.memories);
+            let own = self.agents.iter().any(|agent| agent.memory.is_some());
+            !own && !memories.store.keeps(&memories.session_scope)
+        };
+        for (who, names) in declared {
+            if let Some(why) = tools::closed(names, registered) {
+                return Err(Error::session(format!("{who} lists tools and {why}")));
+            }
+            for name in names {
+                let why = match name.as_str() {
+                    tools::COMMAND_TOOL if idle => "no command is allowed in this session",
+                    name if forgets && tools::MEMORY_TOOLS.contains(&name) => {
+                        "this session keeps no memory"
+                    }
+                    _ => continue,
+                };
+                logging::warning(&format!(
+                    "{who} lists the tool {name}, and {why}, so it is not offered."
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Say so when nobody gets what somebody went to the trouble of bringing: a
+    /// tool or a server that the harness leaves off its list.
+    fn check_left_out(
+        &self,
+        registered: &[String],
+        permitted: &[String],
+        skills: &HashMap<String, Vec<SkillConfig>>,
+    ) {
+        let Some(listed) = &self.gameplan.harness.tools else {
+            return;
+        };
+        let offered = |name: &String| {
+            let mut skills = skills.values().flatten();
+            permitted.contains(name) || skills.any(|skill| skill.requires_tools.contains(name))
+        };
+        let served = |name: &String| self.connected.iter().any(|(_, own)| own.contains(name));
+        let tools = registered
+            .iter()
+            .filter(|name| !tools::built_in(name) && !served(name) && !offered(name))
+            .map(|name| format!("the tool '{name}'"));
+        let servers = self
+            .connected
+            .iter()
+            .filter(|(server, own)| !listed.contains(server) && !own.iter().any(offered))
+            .map(|(server, _)| format!("the server '{server}'"));
+        for left_out in tools.chain(servers) {
+            logging::warning(&format!(
+                "Gameplan '{}' lists the tools its agents get, and {left_out} is not on the \
+                 list, so nobody is offered it. Add it to 'tools' there.",
+                self.gameplan.name
+            ));
+        }
     }
 
     /// Record the tool list of every agent that declared one, against the set
@@ -1489,6 +2038,7 @@ impl Session {
         let mut declared = HashMap::new();
         for agent in &self.agents {
             let Some(names) = &agent.tools else { continue };
+            let names = self.spelled_out(names);
             let unknown: Vec<&str> = names
                 .iter()
                 .filter(|name| !permitted.contains(name))
@@ -1505,23 +2055,23 @@ impl Session {
                     unknown.join(", "),
                 )));
             }
-            declared.insert(agent.name.clone(), names.clone());
+            declared.insert(agent.name.clone(), names);
         }
         *lock(&self.shared.agent_tools) = declared;
         Ok(())
     }
 
-    /// Render the *permitted* context sources for every agent, and cache what
-    /// they said.
+    /// Render the permitted context sources for every agent, and cache what they
+    /// said.
     ///
     /// One call per source per agent, and the text is what every turn reads.
     /// A source that returns nothing is dropped here rather than in the prompt,
     /// so the cache holds what an agent actually sees.
-    fn resolve_context(&self, permitted: &[String]) -> Result<()> {
+    fn refresh_context(&self) -> Result<()> {
         let sources: Vec<(String, Arc<dyn ContextSource>)> = self
             .context
             .iter()
-            .filter(|(name, _)| permitted.contains(name))
+            .filter(|(name, _)| self.permitted_context.contains(name))
             .map(|(name, source)| (name.clone(), Arc::clone(source)))
             .collect();
         let mut cache: HashMap<String, Vec<(String, String)>> = HashMap::new();
@@ -1553,9 +2103,18 @@ impl Session {
     /// thing that has no session-level default to wait for — the agent's
     /// [`Position`](crate::role::Position).
     fn resolve_agents(&mut self) -> Result<()> {
+        if self.shared.provider.is_none() {
+            // Not onto a provider the caller passed: the variable names one of
+            // its own.
+            if self.defaults.model.is_none() {
+                self.defaults.model = fallback_model();
+            }
+            self.check_models_named()?;
+        }
         for agent in &mut self.agents {
             agent.inherit(&self.defaults)?;
         }
+        self.connect_agents()?;
         // The one option that composes rather than overrides, so it is settled
         // against the access manager rather than against `defaults`: an agent
         // workspace has to be *checked* against the session's, not merely
@@ -1566,6 +2125,72 @@ impl Session {
                 continue;
             };
             manager.confine_agent(&agent.name, workspace)?;
+        }
+        Ok(())
+    }
+
+    /// Ask for a model by the ways there are to give one, where there is none.
+    fn check_models_named(&self) -> Result<()> {
+        if self.defaults.model.is_some() {
+            return Ok(());
+        }
+        let without: Vec<&str> = self
+            .agents
+            .iter()
+            .filter(|agent| agent.provider.is_none() && agent.model.is_none())
+            .map(|agent| agent.name.as_str())
+            .collect();
+        if without.is_empty() {
+            return Ok(());
+        }
+        Err(Error::session(format!(
+            "No model configured for {}. Name one as provider/model, for example \
+             anthropic/claude-opus-5-6: as the session's model, under 'model' in the harness \
+             file, or in ${MODEL_VARIABLE}. Or pass the session a provider of your own.",
+            without.join(", ")
+        )))
+    }
+
+    /// Find every agent that has a model and nobody to ask for it the provider
+    /// its model names.
+    ///
+    /// Agents on one model share one connection, and agents on two models of one
+    /// provider do not: what a provider learns about an endpoint, such as that it
+    /// takes no reasoning effort, is true of the model it was asked for.
+    fn connect_agents(&mut self) -> Result<()> {
+        if self.shared.provider.is_some() {
+            return Ok(());
+        }
+        let waiting = |agent: &&mut Agent| agent.provider.is_none();
+        let mut wanted: Vec<(String, Vec<String>)> = Vec::new();
+        for agent in self.agents.iter_mut().filter(waiting) {
+            let model = agent.model_name().to_string();
+            match wanted.iter_mut().find(|(known, _)| *known == model) {
+                Some((_, agents)) => agents.push(agent.name.clone()),
+                None => wanted.push((model, vec![agent.name.clone()])),
+            }
+        }
+        let mut connected = HashMap::new();
+        let mut problems = Vec::new();
+        for (text, agents) in &wanted {
+            match connect(text) {
+                Ok(found) => {
+                    connected.insert(text.clone(), found);
+                }
+                Err(error) => problems.push(format!("  - {}: {error}", agents.join(", "))),
+            }
+        }
+        if !problems.is_empty() {
+            return Err(Error::session(format!(
+                "Not every agent has a model to run on:\n{}",
+                problems.join("\n")
+            )));
+        }
+        for agent in self.agents.iter_mut().filter(waiting) {
+            if let Some((provider, model)) = connected.get(agent.model_name()) {
+                agent.provider = Some(Arc::clone(provider));
+                agent.model = Some(model.clone());
+            }
         }
         Ok(())
     }
@@ -1581,7 +2206,7 @@ impl Session {
     /// persona lookup stays a plain read and the same file is used no matter
     /// what the working directory does mid-session.
     fn resolve_personas(&mut self) -> Result<()> {
-        let search: Vec<PathBuf> = self.gameplan.directory().into_iter().collect();
+        let search = self.beside_the_harness();
         for agent in &mut self.agents {
             let Some(persona) = agent.persona.as_deref().filter(|p| p.ends_with(".md")) else {
                 continue;
@@ -1595,7 +2220,7 @@ impl Session {
                     agent.name, persona
                 ))
             })?;
-            agent.persona = Some(absolute(&resolved).display().to_string());
+            agent.persona = Some(pinned(&resolved).display().to_string());
         }
         Ok(())
     }
@@ -1658,9 +2283,7 @@ impl Session {
         self.conversation.say(sender, content, turn_idx, msg_type);
         self.shared.channel.send(sender, content)?;
         self.save()?;
-        if !self.turn_delay.is_zero() {
-            std::thread::sleep(self.turn_delay);
-        }
+        pause(self.turn_delay);
         Ok(())
     }
 
@@ -1761,13 +2384,54 @@ impl Session {
     /// of the two binds. Read per agent because a mixed-provider session has one
     /// figure per model, and compacting the whole run against the largest of
     /// them would fail on every turn taken by the smallest.
+    ///
+    /// Both can be wrong about a model that nobody described, so what it has
+    /// refused binds as well.
     fn context_ceiling(&self, agent: &Agent) -> usize {
-        self.shared
-            .provider_for(agent)
-            .and_then(|provider| provider.context_window(agent.model_name()))
-            .map_or(self.max_context_tokens, |window| {
-                window.min(self.max_context_tokens)
-            })
+        let Some(provider) = self.shared.provider_for(agent) else {
+            return self.max_context_tokens;
+        };
+        let model = agent.model_name();
+        let refused = (provider.name().to_string(), model.to_string());
+        [
+            provider.context_window(model),
+            self.refused.get(&refused).copied(),
+        ]
+        .into_iter()
+        .flatten()
+        .fold(self.max_context_tokens, usize::min)
+    }
+
+    /// Take note that the model of *agent* refused a request whose messages
+    /// came to *size* estimated tokens.
+    ///
+    /// For a local model this is often the first that is known about what it
+    /// holds. From here on its requests stay below that, and tool results are
+    /// cut to match, instead of every long one being refused first.
+    fn heed_refusal(&mut self, agent: &Agent, base_prompt: &str, size: usize) -> Result<()> {
+        let refused = self.prompt_overhead(agent, base_prompt)? + size;
+        let Some(provider) = self.shared.provider_for(agent) else {
+            return Ok(());
+        };
+        if refused >= self.context_ceiling(agent) {
+            return Ok(());
+        }
+        let model = (provider.name().to_string(), agent.model_name().to_string());
+        if self.refused.insert(model, refused).is_some() {
+            return Ok(());
+        }
+        self.emit_system(&format!(
+            "The model of {} refused about {refused} tokens as too long, so it gets less from \
+             now on. Set max_context_tokens (--context) to what it holds to begin that way.",
+            agent.name
+        ))
+    }
+
+    /// Estimated tokens *agent*'s request has for messages, next to its system
+    /// prompt and tools.
+    fn room_for(&self, agent: &Agent, base_prompt: &str) -> Result<usize> {
+        let overhead = self.prompt_overhead(agent, base_prompt)?;
+        Ok(self.context_ceiling(agent).saturating_sub(overhead))
     }
 
     /// Compact the conversation until it fits *fraction* of what this agent's
@@ -1776,7 +2440,8 @@ impl Session {
     /// *fraction* is `1.0` for the ordinary pre-turn check. It is lower only
     /// when a provider has already refused the request as too long, where
     /// re-measuring against the same allowance would conclude the conversation
-    /// fits and change nothing.
+    /// fits and change nothing. The conversation is then brought down to that
+    /// fraction of itself.
     fn fit_conversation(&mut self, agent: &Agent, base_prompt: &str, fraction: f64) -> Result<()> {
         let ceiling = self.context_ceiling(agent);
         let overhead = self.prompt_overhead(agent, base_prompt)?;
@@ -1789,12 +2454,16 @@ impl Session {
                  conversation, which already meets or exceeds the context \
                  ceiling of {ceiling}. Compaction shrinks the conversation \
                  only, so nothing it can do would make this request fit. Raise \
-                 max_context_tokens, or cut the persona, skill index, tool set, \
-                 context sources, or memory.",
+                 max_context_tokens if the model holds more, or cut the persona, \
+                 skill index, tool set, context sources, or memory.",
                 agent.name
             )));
         }
-        let available = (((ceiling - overhead) as f64) * fraction) as usize;
+        let mut room = ceiling - overhead;
+        if fraction < 1.0 {
+            room = room.min(estimate_turns(self.conversation.turns()));
+        }
+        let available = ((room as f64) * fraction) as usize;
 
         let mut failure: Option<Error> = None;
         let compacted = compact(self.conversation.turns(), available, |turns| {
@@ -1890,7 +2559,7 @@ impl LoopHost for Session {
             &agent,
             &prompt,
             &format!("turn from {name}"),
-            Some(instruction),
+            Some(instruction).filter(|text| !text.is_empty()),
         )
     }
 
@@ -1927,6 +2596,88 @@ impl LoopHost for Session {
     }
 }
 
+/// The policy a session works under: the caller's, and on top of it what the
+/// harness file asks for where the caller trusts it.
+///
+/// Where a file wants notes kept matters only in a session that writes any.
+fn settle_access(
+    policy: Option<AccessPolicy>,
+    gameplan: &GameplanConfig,
+    trusted: bool,
+    memory_write: bool,
+) -> Result<AccessPolicy> {
+    let request = &gameplan.harness.access;
+    let wanted = gameplan.harness.requests();
+    let starts = !gameplan.harness.mcp.is_empty();
+    let asks = request.asks() || starts || (memory_write && !wanted.is_empty());
+    if policy.is_none() && !trusted && asks {
+        let wanted: Vec<String> = wanted.iter().map(|line| format!("  - {line}")).collect();
+        return Err(Error::session(format!(
+            "The harness '{}' asks for access that nobody has granted:\n{}\nSet trust_harness \
+             to grant it, or pass an access_policy that says what is allowed instead.",
+            gameplan.name,
+            wanted.join("\n")
+        )));
+    }
+    let mut policy = policy.unwrap_or_default();
+    if trusted {
+        policy.grant(request);
+    } else if policy.allowed_hosts.is_empty() {
+        // Nobody has to agree to being held to less.
+        policy.allowed_hosts.clone_from(&request.hosts);
+    }
+    Ok(policy)
+}
+
+/// The order of a session nobody directs, as its participants are told it.
+///
+/// Each sees only its own turns come up, so without this a planner has no reason
+/// to leave the work to whoever does it next. Empty for one agent with one job.
+fn running_order(spec: &LoopSpec, participants: &[String]) -> String {
+    let alone = participants.len() == 1;
+    if alone && spec.phases.len() < 2 {
+        return String::new();
+    }
+    if spec.phases.is_empty() {
+        return format!(
+            "This session is shared by {}, who take turns in that order.",
+            participants.join(", ")
+        );
+    }
+    let lines = spec.phases.iter().enumerate().map(|(index, phase)| {
+        let mut line = format!("{}. {}", index + 1, phase.name);
+        let agents = if phase.agents.is_empty() {
+            participants
+        } else {
+            &phase.agents
+        };
+        if !alone {
+            line.push_str(&format!(": {}", agents.join(", ")));
+            if phase.parallel.is_some() && agents.len() > 1 {
+                line.push_str(", at the same time");
+            }
+        }
+        let rounds = phase.rounds.min(spec.max_rounds.unwrap_or(i64::MAX));
+        if rounds > 1 {
+            line.push_str(&format!(" (up to {rounds} rounds)"));
+        }
+        line
+    });
+    let lines = lines.collect::<Vec<_>>().join("\n");
+    if alone {
+        format!(
+            "The session runs in this order:\n{lines}\n\
+             Do one at a time. You are told when the next one begins."
+        )
+    } else {
+        format!(
+            "This session is shared by {}. It runs in this order:\n{lines}\n\
+             Do your own part when your turn comes, and leave the rest to whoever it belongs to.",
+            participants.join(", ")
+        )
+    }
+}
+
 /// How a participant's persona is named in the orchestrator's roster.
 ///
 /// A file path is not a character description. Listing `- Alice
@@ -1941,6 +2692,57 @@ fn persona_label(agent: &Agent) -> Result<String> {
         return Ok(persona.to_string());
     }
     Ok(load_persona(persona, &[])?.name)
+}
+
+/// What a participant is there to do, in the one line the roster has for it.
+///
+/// Whoever decides who speaks next has to know what each of them is for, and a
+/// name seldom says it. A role file says it in its `description`; a job written
+/// as prose is its own. An agent that was given none has none to tell.
+fn job_label(agent: &Agent) -> Result<String> {
+    /// Enough to tell the agents apart. The rest is theirs to read.
+    const ENOUGH: usize = 300;
+    let job = match agent.role.as_deref() {
+        None => return Ok(String::new()),
+        Some(file) if file.ends_with(".md") => load_role(file, &[])?.description,
+        Some(prose) => prose.to_string(),
+    };
+    let mut line = String::new();
+    for word in job.split_whitespace() {
+        if line.len() + word.len() > ENOUGH {
+            line.push_str(" …");
+            break;
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    Ok(line)
+}
+
+/// Check where a memory scope keeps its file, and put a relative one in the
+/// workspace of whoever it belongs to.
+///
+/// The store names the file, because only it knows whether the scope is one. A
+/// store keeping nothing on disk answers `None` and is checked against nothing.
+/// Only a scope that *is* its path can be moved by writing it differently; any
+/// other is the store's own naming, and is checked where the store puts it.
+fn memory_scope(
+    manager: &mut AccessManager,
+    store: &dyn MemoryStore,
+    scope: &str,
+    purpose: &str,
+    actor: &str,
+) -> Result<String> {
+    let Some(path) = store.path(scope) else {
+        return Ok(scope.to_string());
+    };
+    if path == Path::new(scope) {
+        return manager.own_file(purpose, scope, actor);
+    }
+    manager.own_file(purpose, &absolute(&path).display().to_string(), actor)?;
+    Ok(scope.to_string())
 }
 
 /// Refuse a skill that requires a tool nobody registered.
@@ -1985,270 +2787,14 @@ fn check_required_tools(
     )))
 }
 
-/// Run a command and report the attempt through the channel.
-///
-/// The channel owns where output goes and how it is presented. Printing
-/// straight to stdout would mean a session configured with a `FileChannel` or a
-/// caller's own remote channel recorded every turn *except* the commands agents
-/// actually ran. An unnamed actor is a direct call by the host program, which
-/// nobody needs told about.
-fn run_and_log(
-    access: &Mutex<AccessManager>,
-    channel: &dyn Channel,
-    command: &str,
-    cwd: Option<&Path>,
-    timeout: Option<Duration>,
-    actor: &str,
-) -> Result<String> {
-    let manager = lock(access).clone();
-    // A command with no working directory of its own starts at the session
-    // workspace, so a confined session's commands are *in* the confinement
-    // rather than merely unable to name their way out of it.
-    let cwd = cwd.unwrap_or_else(|| manager.workspace_for(actor));
-    let outcome = exec::run_command(&manager, command, Some(cwd), timeout, actor);
-    if actor.is_empty() {
-        return outcome;
-    }
-    log_command(channel, command, actor, &outcome)?;
-    outcome
-}
-
-fn log_command(
-    channel: &dyn Channel,
-    command: &str,
-    actor: &str,
-    outcome: &Result<String>,
-) -> Result<()> {
-    let status = match outcome {
-        Ok(_) => "approved",
-        Err(Error::AccessDenied(_)) => "denied",
-        Err(_) => "failed",
-    };
-    channel.send_system(&format!("[Command:{status}] {actor}: {command}"))
-}
-
-/// Register the built-in tools: `cmd`, `read_file`, `list_dir`, and memory.
-///
-/// These take the calling agent's name because the access prompt, the command
-/// log, and per-agent memory all identify who asked; `add_tool` handlers do
-/// not, so the specs are built here rather than through the public method.
-///
-/// `write_memory` is registered only for a writing session, and `edit_memory`
-/// only for one whose store also answers
-/// [`budget`](crate::memory::MemoryStore::budget). Advertising a tool whose
-/// every call would be discarded is worse than not offering it, and under a
-/// store that keeps notes as they were written every revision is refused. The
-/// memory tools are ordinary registered tools rather than reserved
-/// runtime-owned names, which is what lets a gameplan narrow them away through
-/// its `tools:` list — `tools: [cmd, read_memory]` is read-only memory with no
-/// extra machinery.
-fn default_tools(
-    access: &Arc<Mutex<AccessManager>>,
-    memories: &Arc<Mutex<Memories>>,
-    channel: &Arc<dyn Channel>,
-    memory_write: bool,
-    memory_filter: Option<&Arc<dyn MemoryFilter>>,
-) -> Vec<ToolSpec> {
-    let mut tools = Vec::new();
-
-    tools.push(
-        ToolSpec::new(
-            "cmd",
-            "Run an allowed command without shell interpretation.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "command": {
-                        "type": "string",
-                        "description": "Command and arguments to execute.",
-                    }
-                },
-                "required": ["command"],
-            }),
-            {
-                let access = Arc::clone(access);
-                let channel = Arc::clone(channel);
-                Arc::new(move |arguments: &Arguments, actor: &str| {
-                    run_and_log(
-                        &access,
-                        channel.as_ref(),
-                        &argument(arguments, "command"),
-                        None,
-                        Some(exec::DEFAULT_TIMEOUT),
-                        actor,
-                    )
-                })
-            },
-        )
-        .with_actor(),
+/// Copy one message of an agent's tool exchange into the shared conversation.
+fn mirror(conversation: &mut Conversation, actor: &str, message: &Value) {
+    let text = |key: &str| message.get(key).and_then(Value::as_str);
+    conversation.exchange(
+        actor,
+        text("role").unwrap_or_default(),
+        text("content").unwrap_or_default(),
     );
-
-    tools.push(
-        ToolSpec::new(
-            "read_file",
-            "Read a file and return its contents.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "Path to the file to read."}
-                },
-                "required": ["path"],
-            }),
-            {
-                let access = Arc::clone(access);
-                Arc::new(move |arguments: &Arguments, actor: &str| {
-                    exec::read_file(&lock(&access), &argument(arguments, "path"), actor)
-                })
-            },
-        )
-        .with_actor(),
-    );
-
-    tools.push(
-        ToolSpec::new(
-            "list_dir",
-            "List entries in a directory.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "Path to the directory."}
-                },
-                "required": ["path"],
-            }),
-            {
-                let access = Arc::clone(access);
-                Arc::new(move |arguments: &Arguments, actor: &str| {
-                    let entries =
-                        exec::list_dir(&lock(&access), &argument(arguments, "path"), actor)?;
-                    Ok(entries.join(", "))
-                })
-            },
-        )
-        .with_actor(),
-    );
-
-    tools.push(
-        ToolSpec::new(
-            "read_memory",
-            "Read this session's memory and return it as written.",
-            json!({"type": "object", "properties": {}}),
-            {
-                let memories = Arc::clone(memories);
-                Arc::new(move |_arguments: &Arguments, actor: &str| {
-                    let (store, scope) = store_for(&memories, actor);
-                    let content = store.read(&scope)?.trim().to_string();
-                    Ok(if content.is_empty() {
-                        "(memory is empty)".to_string()
-                    } else {
-                        content
-                    })
-                })
-            },
-        )
-        .with_actor(),
-    );
-
-    if memory_write {
-        tools.push(
-            ToolSpec::new(
-                "write_memory",
-                "Append a note to this session's memory, which every agent \
-                 in the session reads. The note is stored as written: include \
-                 whoever and whenever matters, because nothing is added around \
-                 it. A session may filter what it keeps, so a note is not \
-                 guaranteed to be stored.",
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "note": {"type": "string", "description": "The note to store, as written."}
-                    },
-                    "required": ["note"],
-                }),
-                {
-                    let memories = Arc::clone(memories);
-                    let filter = memory_filter.cloned();
-                    Arc::new(move |arguments: &Arguments, actor: &str| {
-                        let stored = remember(
-                            &memories,
-                            filter.as_ref(),
-                            actor,
-                            &argument(arguments, "note"),
-                        )?;
-                        Ok(if stored {
-                            "Saved to memory.".to_string()
-                        } else {
-                            "Not saved: this session did not keep that note.".to_string()
-                        })
-                    })
-                },
-            )
-            .with_actor(),
-        );
-
-        if let Some(budget) = lock(memories).store.budget() {
-            tools.push(
-                ToolSpec::new(
-                    "edit_memory",
-                    format!(
-                        "Revise this session's memory, which is capped at {budget} \
-                         characters. `old_text` is any fragment appearing in exactly \
-                         one stored entry and is how that entry is found; giving a \
-                         fragment that matches none or several changes nothing and \
-                         says so. `new_text` replaces that entry whole — not just \
-                         the fragment — and leaving it out removes the entry \
-                         instead. Use this when a write is refused for want of \
-                         room: merge two overlapping entries into one shorter \
-                         entry, or remove one that no longer matters, then write \
-                         the note again.",
-                    ),
-                    json!({
-                        "type": "object",
-                        "properties": {
-                            "old_text": {
-                                "type": "string",
-                                "description": "A fragment appearing in exactly one stored entry.",
-                            },
-                            "new_text": {
-                                "type": "string",
-                                "description": "The entry's replacement. Omit to remove the entry.",
-                            },
-                        },
-                        "required": ["old_text"],
-                    }),
-                    {
-                        let memories = Arc::clone(memories);
-                        let filter = memory_filter.cloned();
-                        Arc::new(move |arguments: &Arguments, actor: &str| {
-                            let new = argument(arguments, "new_text");
-                            let revised = revise_memory(
-                                &memories,
-                                filter.as_ref(),
-                                actor,
-                                &argument(arguments, "old_text"),
-                                &new,
-                            )?;
-                            Ok(match (revised, new.trim().is_empty()) {
-                                (true, true) => "Entry removed from memory.".to_string(),
-                                (true, false) => "Entry replaced in memory.".to_string(),
-                                (false, _) => {
-                                    "Not changed: this session did not keep that revision."
-                                        .to_string()
-                                }
-                            })
-                        })
-                    },
-                )
-                .with_actor(),
-            );
-        }
-    }
-
-    tools
-}
-
-/// One string argument as the model supplied it.
-fn argument(arguments: &Arguments, name: &str) -> String {
-    arguments.get(name).map(pyfmt::str).unwrap_or_default()
 }
 
 /// Render chat messages the way a provider request carries them.
@@ -2259,13 +2805,21 @@ fn as_values(messages: &[ChatMessage]) -> Vec<Value> {
         .collect()
 }
 
+/// Where a role or persona is read from for the rest of the run, whatever the
+/// working directory does meanwhile. A compiled-in one is the same from
+/// everywhere already.
+fn pinned(path: &Path) -> PathBuf {
+    if assets::is_compiled_in(path) {
+        return path.to_path_buf();
+    }
+    absolute(path)
+}
+
 /// A path with the working directory prepended when it is relative.
 ///
-/// Personas are pinned before the run so the same file is read no matter what
-/// the working directory does mid-session. `canonicalize` would do more than
-/// that — it also resolves symlinks, which would rewrite a path the caller
-/// deliberately pointed through one.
-fn absolute(path: &Path) -> PathBuf {
+/// `canonicalize` would do more than that — it also resolves symlinks, which
+/// would rewrite a path the caller deliberately pointed through one.
+pub(crate) fn absolute(path: &Path) -> PathBuf {
     if path.is_absolute() {
         return path.to_path_buf();
     }
@@ -2283,7 +2837,15 @@ mod tests {
 
     use crate::memory::CuratedMemory;
     use crate::provider::{ProviderBase, ProviderResponse, ReasoningEffort};
-    use crate::testing::TempDir;
+    use crate::testing::{TempDir, ROUTED};
+
+    /// The defaults, with an orchestrator that has to call for every turn.
+    fn routed() -> SessionConfig {
+        SessionConfig {
+            gameplan: ROUTED.to_string(),
+            ..SessionConfig::default()
+        }
+    }
 
     /// Replies in order, repeating the last one, recording every request.
     struct SequenceProvider {
@@ -2422,7 +2984,7 @@ mod tests {
             memory: temp.child("memory.md"),
             access_policy: confined(temp),
             turn_delay: Duration::ZERO,
-            ..SessionConfig::default()
+            ..routed()
         };
         let mut session = Session::new(config).expect("the debate gameplan loads");
         session
@@ -2584,7 +3146,7 @@ mod tests {
     fn a_second_orchestrator_is_refused_by_name() {
         let mut session = Session::new(SessionConfig {
             topic: "T".to_string(),
-            ..SessionConfig::default()
+            ..routed()
         })
         .expect("the debate gameplan loads");
         session
@@ -2608,10 +3170,10 @@ mod tests {
             memory: temp.child("memory.md"),
             access_policy: confined(&temp),
             turn_delay: Duration::ZERO,
-            ..SessionConfig::default()
+            ..routed()
         };
 
-        // No provider anywhere, and the error names who is missing one.
+        // No provider, and a model that names none either.
         let mut session = Session::new(SessionConfig {
             provider: None,
             ..base()
@@ -2621,8 +3183,23 @@ mod tests {
             .add_agent(Agent::new("Alice").with_model("m"))
             .expect("add agent");
         let error = error_text(&session.run().expect_err("no provider"));
-        assert!(error.contains("No provider configured"));
-        assert!(error.contains("Missing: Alice"));
+        assert!(error.contains("Alice: The model 'm' does not say who serves it"));
+        assert!(error.contains("provider/model"));
+
+        // No model at all, which is where everybody starts. A developer may
+        // well have the variable set; the test is about when it is not.
+        std::env::remove_var(MODEL_VARIABLE);
+        let mut session = Session::new(SessionConfig {
+            provider: None,
+            ..base()
+        })
+        .expect("loads");
+        for name in ["Alice", "Bob"] {
+            session.add_agent(Agent::new(name)).expect("add agent");
+        }
+        let error = error_text(&session.run().expect_err("no model"));
+        assert!(error.contains("No model configured for Alice, Bob."));
+        assert!(error.contains("$KERNESS_MODEL"));
 
         // No topic.
         let mut session = Session::new(SessionConfig {
@@ -2648,7 +3225,7 @@ mod tests {
         assert!(error_text(&session.run().expect_err("no participants"))
             .contains("No participant agents added."));
 
-        // No orchestrator, which no harness can waive.
+        // No orchestrator, in a harness that says it needs one.
         let mut session = Session::new(SessionConfig {
             provider: Some(Arc::new(SequenceProvider::new(&["x"]))),
             ..base()
@@ -2661,7 +3238,7 @@ mod tests {
             .add_agent(Agent::new("Bob").with_model("m"))
             .expect("add agent");
         let error = error_text(&session.run().expect_err("no orchestrator"));
-        assert!(error.contains("No orchestrator agent added."));
+        assert!(error.contains("gameplan 'debate' requires an orchestrator"));
         assert!(error.contains("role is 'orchestrator'"));
     }
 
@@ -2672,7 +3249,7 @@ mod tests {
             topic: "T".to_string(),
             memory: temp.child("memory.md"),
             access_policy: confined(&temp),
-            ..SessionConfig::default()
+            ..routed()
         })
         .expect("loads");
         let handler: Arc<dyn ToolHandler> = Arc::new(|_: &Arguments, _: &str| Ok("ok".to_string()));
@@ -2714,6 +3291,19 @@ mod tests {
                 .expect_err("complete specs obey the same collision rules");
             assert!(error_text(&error).contains(expected), "{name}: {error}");
         }
+
+        // A provider would refuse the whole request, once there is one.
+        let long = "a".repeat(MAX_TOOL_NAME + 1);
+        for name in ["", "look up", "tickets.read", "größe", "<lambda>", &long] {
+            let error = session
+                .add_tool(name, "d", schema.clone(), Arc::clone(&handler))
+                .map(|_| ())
+                .expect_err(name);
+            assert!(error_text(&error).contains("cannot be named"), "{error}");
+        }
+        session
+            .add_tool(&long[1..], "d", schema, handler)
+            .expect("as long as it can be");
     }
 
     #[test]
@@ -2722,7 +3312,7 @@ mod tests {
         let inherited = Session::new(SessionConfig {
             topic: "T".to_string(),
             max_rounds: None,
-            ..SessionConfig::default()
+            ..routed()
         })
         .expect("loads");
         assert_eq!(inherited.max_rounds(), 3);
@@ -2730,7 +3320,7 @@ mod tests {
         let zero = Session::new(SessionConfig {
             topic: "T".to_string(),
             max_rounds: Some(0),
-            ..SessionConfig::default()
+            ..routed()
         })
         .expect("loads");
         assert_eq!(zero.max_rounds(), 0);
@@ -2817,7 +3407,7 @@ mod tests {
             memory: temp.child("memory.md"),
             access_policy: confined(&temp),
             turn_delay: Duration::ZERO,
-            ..SessionConfig::default()
+            ..routed()
         };
         let mut session = Session::new(config).expect("a session");
         session
@@ -2849,7 +3439,7 @@ mod tests {
             memory: temp.child("memory.md"),
             access_policy: confined(&temp),
             turn_delay: Duration::ZERO,
-            ..SessionConfig::default()
+            ..routed()
         };
         let mut session = Session::new(config).expect("loads");
         session
@@ -2885,7 +3475,7 @@ mod tests {
             memory: temp.child("memory.md"),
             access_policy: confined(&temp),
             turn_delay: Duration::ZERO,
-            ..SessionConfig::default()
+            ..routed()
         };
         let mut session = Session::new(config).expect("loads");
         let mut alice = Agent::new("Alice").with_model("m");
@@ -2907,6 +3497,50 @@ mod tests {
     }
 
     #[test]
+    fn the_roster_says_what_everybody_is_there_for() {
+        // Whoever decides who speaks next cannot tell it from a name.
+        let temp = TempDir::new("roster-jobs");
+        let provider = Arc::new(SequenceProvider::new(&["END_SESSION", "Done."]));
+        let config = SessionConfig {
+            topic: "T".to_string(),
+            provider: Some(Arc::clone(&provider) as Arc<dyn Provider>),
+            channel: Some(Arc::new(CaptureChannel::default())),
+            memory: temp.child("memory.md"),
+            access_policy: confined(&temp),
+            turn_delay: Duration::ZERO,
+            ..routed()
+        };
+        let mut session = Session::new(config).expect("loads");
+        let file = temp.write(
+            "auditor.md",
+            "---\ndescription: Checks the numbers.\n---\n\nYou audit. Tell nobody.\n",
+        );
+        let long = format!("Read the change.\n\n  {}", "Find what breaks. ".repeat(40));
+        for (name, role) in [
+            ("Alice", Some(long.as_str())),
+            ("Bob", Some(&*file.display().to_string())),
+            ("Carol", None),
+        ] {
+            let mut agent = Agent::new(name).with_model("m");
+            agent.role = role.map(str::to_string);
+            session.add_agent(agent).expect("add agent");
+        }
+        session
+            .add_agent(Agent::new("Mod").with_model("m").with_role("orchestrator"))
+            .expect("accepted");
+        session.run().expect("a run");
+
+        let prompt = provider.system_prompts().remove(0);
+        // One line each, however it was written, and no longer than it takes.
+        let alice = prompt.lines().find(|line| line.starts_with("- Alice"));
+        let alice = alice.expect("she is listed");
+        assert!(alice.starts_with("- Alice: Read the change. Find what breaks. Find"));
+        assert!(alice.ends_with(" …") && alice.len() < 340, "{alice}");
+        assert!(prompt.contains("\n- Bob: Checks the numbers.\n- Carol\n"));
+        assert!(!prompt.contains("Tell nobody"), "{prompt}");
+    }
+
+    #[test]
     fn a_missing_persona_stops_the_run_before_it_costs_anything() {
         let temp = TempDir::new("persona-missing");
         let provider = Arc::new(SequenceProvider::new(&["END_SESSION", "Done."]));
@@ -2917,7 +3551,7 @@ mod tests {
             memory: temp.child("memory.md"),
             access_policy: confined(&temp),
             turn_delay: Duration::ZERO,
-            ..SessionConfig::default()
+            ..routed()
         };
         let mut session = Session::new(config).expect("loads");
         let mut alice = Agent::new("Alice").with_model("m");
@@ -2942,7 +3576,7 @@ mod tests {
     fn the_exec_setter_replaces_the_command_patterns() {
         let mut session = Session::new(SessionConfig {
             topic: "T".to_string(),
-            ..SessionConfig::default()
+            ..routed()
         })
         .expect("loads");
         assert!(session.exec().is_empty());
@@ -2964,7 +3598,7 @@ mod tests {
             topic: "T".to_string(),
             channel: Some(Arc::clone(&channel) as Arc<dyn Channel>),
             access_policy: Some(policy),
-            ..SessionConfig::default()
+            ..routed()
         })
         .expect("loads");
 
@@ -3108,7 +3742,7 @@ mod tests {
                 access_policy: confined(&temp),
                 memory_write: true,
                 turn_delay: Duration::ZERO,
-                ..SessionConfig::default()
+                ..routed()
             };
             let mut session = Session::new(config).expect("loads");
             session
@@ -3142,7 +3776,7 @@ mod tests {
             topic: "T".to_string(),
             memory: temp.child("memory.md"),
             access_policy: confined(&temp),
-            ..SessionConfig::default()
+            ..routed()
         })
         .expect("loads");
         let names: Vec<String> = read_only
@@ -3159,7 +3793,7 @@ mod tests {
             memory: temp.child("memory.md"),
             access_policy: confined(&temp),
             memory_write: true,
-            ..SessionConfig::default()
+            ..routed()
         })
         .expect("loads");
         let names: Vec<String> = writing
@@ -3180,7 +3814,7 @@ mod tests {
             memory: path.clone(),
             access_policy: confined(&temp),
             memory_write: true,
-            ..SessionConfig::default()
+            ..routed()
         })
         .expect("loads");
         session
@@ -3240,7 +3874,7 @@ mod tests {
             access_policy: confined(&temp),
             memory_write: true,
             memory_filter: Some(Arc::new(NoSecrets)),
-            ..SessionConfig::default()
+            ..routed()
         })
         .expect("loads");
         session
@@ -3289,7 +3923,7 @@ mod tests {
                 access_policy: confined(&temp),
                 memory_write: true,
                 memory_store: store,
-                ..SessionConfig::default()
+                ..routed()
             })
             .expect("loads")
             .shared
@@ -3310,7 +3944,7 @@ mod tests {
             access_policy: confined(&temp),
             memory_write: true,
             memory_store: Some(Arc::new(CuratedMemory::new(&temp.0).with_budget(600))),
-            ..SessionConfig::default()
+            ..routed()
         })
         .expect("loads")
         .shared
@@ -3343,7 +3977,7 @@ mod tests {
             memory_write: true,
             memory_filter: Some(Arc::new(NoSecrets)),
             memory_store: Some(Arc::new(CuratedMemory::new(&temp.0))),
-            ..SessionConfig::default()
+            ..routed()
         })
         .expect("loads");
         session
@@ -3486,7 +4120,7 @@ mod tests {
             memory_write: true,
             access_policy: confined(&temp),
             turn_delay: Duration::ZERO,
-            ..SessionConfig::default()
+            ..routed()
         };
         let mut session = Session::new(config.clone()).expect("loads");
         let mut alice = Agent::new("Alice").with_model("m");
@@ -3623,7 +4257,7 @@ mod tests {
             memory_write: true,
             memory_filter: Some(Arc::new(NoSecrets)),
             access_policy: confined(&temp),
-            ..SessionConfig::default()
+            ..routed()
         })
         .expect("loads");
         session
@@ -3677,7 +4311,7 @@ mod tests {
             topic: "T".to_string(),
             memory: outside.clone(),
             access_policy: confined(&temp),
-            ..SessionConfig::default()
+            ..routed()
         });
         assert!(
             error_text(&denied.err().expect("the file is outside the workspace"))
@@ -3689,7 +4323,7 @@ mod tests {
             memory: outside,
             memory_store: Some(Arc::new(RecordingStore::default())),
             access_policy: confined(&temp),
-            ..SessionConfig::default()
+            ..routed()
         })
         .expect("a store keeping no file has no path to confine");
     }
@@ -3719,7 +4353,7 @@ mod tests {
             memory_store: Some(Arc::new(Sealed)),
             access_policy: confined(&temp),
             turn_delay: Duration::ZERO,
-            ..SessionConfig::default()
+            ..routed()
         })
         .expect("loads");
         session
@@ -3762,7 +4396,7 @@ mod tests {
             memory: temp.child("memory.md"),
             access_policy: confined(&temp),
             turn_delay: Duration::ZERO,
-            ..SessionConfig::default()
+            ..routed()
         };
         let mut session = Session::new(config).expect("loads");
         session
@@ -3799,7 +4433,7 @@ mod tests {
             memory: temp.child("memory.md"),
             access_policy: confined(&temp),
             turn_delay: Duration::ZERO,
-            ..SessionConfig::default()
+            ..routed()
         };
         let mut session = Session::new(config).expect("loads");
         session
@@ -3847,7 +4481,7 @@ mod tests {
                 access_policy: confined(&temp),
                 session_file: Some(path.clone()),
                 turn_delay: Duration::ZERO,
-                ..SessionConfig::default()
+                ..routed()
             };
             let mut session = Session::new(config).expect("loads");
             session
@@ -3893,7 +4527,7 @@ mod tests {
                 access_policy: confined(&temp),
                 session_file: Some(path.clone()),
                 turn_delay: Duration::ZERO,
-                ..SessionConfig::default()
+                ..routed()
             };
             let mut session = Session::new(config).expect("loads");
             session
@@ -4007,11 +4641,11 @@ mod tests {
                 _: ReasoningEffort,
             ) -> Result<ProviderResponse> {
                 if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
-                    return Err(Error::ProviderHttp {
-                        status_code: 400,
-                        url: "https://api.example.com/v1".to_string(),
-                        body: "maximum context length is 8000 tokens".to_string(),
-                    });
+                    return Err(Error::http(
+                        400,
+                        "https://api.example.com/v1",
+                        "maximum context length is 8000 tokens",
+                    ));
                 }
                 Ok(ProviderResponse::text("END_SESSION"))
             }
@@ -4066,11 +4700,11 @@ mod tests {
                 _: ReasoningEffort,
             ) -> Result<ProviderResponse> {
                 self.calls.fetch_add(1, Ordering::Relaxed);
-                Err(Error::ProviderHttp {
-                    status_code: 400,
-                    url: "https://api.example.com/v1".to_string(),
-                    body: "prompt is too long".to_string(),
-                })
+                Err(Error::http(
+                    400,
+                    "https://api.example.com/v1",
+                    "prompt is too long",
+                ))
             }
         }
 

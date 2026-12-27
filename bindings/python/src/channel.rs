@@ -23,6 +23,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 
 use crate::errors::{Catch, Raise};
+use crate::interrupt::Noticed;
 use crate::types::path_to_py;
 
 /// A Python channel, seen as a framework [`Channel`].
@@ -347,7 +348,8 @@ impl Logger for PyLogger {
                 .call_method1("getLogger", ("kerness",))?
                 .call_method1(method, (message,))?;
             Ok(())
-        });
+        })
+        .noticed();
     }
 }
 

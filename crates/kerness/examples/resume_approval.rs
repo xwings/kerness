@@ -1,4 +1,8 @@
-//! Save an approval, drop the run, then resume without repeating a finished tool.
+//! A tool that waits for a yes, and a program that ends before it is given.
+//!
+//! The run is saved with its question open. The next program that takes it up is
+//! asked the same thing again, and what was done before is not done twice. It is
+//! scripted, and needs no key and no network.
 //!
 //! ```sh
 //! cargo run -p kerness --example resume_approval
@@ -6,24 +10,35 @@
 
 mod support;
 
+use std::fs::{self, DirBuilder};
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
 use kerness::access::AccessPolicy;
 use kerness::tooling::Arguments;
 use kerness::{
-    Agent, ApprovalRequest, ContextToolHandler, ContextToolSpec, Error, PreflightAction, Result,
-    RunInput, RunMode, RunOptions, RunReason, Session, SessionConfig, SessionRun, StepOutcome,
-    ToolContext, ToolIdentity, WaitReason,
+    ApprovalRequest, ContextToolHandler, ContextToolSpec, Error, PreflightAction, Result, RunInput,
+    RunMode, RunOptions, RunReason, Session, SessionConfig, SessionRun, StepOutcome, ToolContext,
+    ToolIdentity, WaitReason,
 };
 use serde_json::json;
 
-use support::{Scripted, Workspace};
+use support::Scripted;
 
-const GAMEPLAN: &str = "---\nname: resume-approval\nagents:\n  orchestrator: false\n  \
-    participants: {min: 1, max: 1}\nloop:\n  max_turns: 4\n  max_rounds: 2\n  \
-    terminate_on: [DONE]\ntools: [record_note]\nresult:\n  saved: {type: int}\n---\n\nSave the requested notes.\n";
+const HARNESS: &str = "\
+---
+name: resume-approval
+team:
+  archivist: Save what you are given, word for word.
+tools: [record_note]
+result:
+  saved: {type: int}
+---
+
+Save the requested notes.
+";
 
 const CALLS: &str = r#"```tool_calls
 [
@@ -31,6 +46,33 @@ const CALLS: &str = r#"```tool_calls
   {"id":"second","name":"record_note","arguments":{"note":"After the resume."}}
 ]
 ```"#;
+
+/// A directory of its own, gone again when the example ends.
+struct Workspace(PathBuf);
+
+impl Workspace {
+    fn new() -> io::Result<Self> {
+        let path = std::env::temp_dir().join(format!("kerness-approval-{}", std::process::id()));
+        let mut builder = DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        // One that is there already is somebody else's, and this fails.
+        builder.create(&path)?;
+        Ok(Self(path))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        if let Err(error) = fs::remove_dir_all(&self.0) {
+            eprintln!("Could not remove {}: {error}", self.0.display());
+        }
+    }
+}
 
 struct RecordNote(Arc<AtomicUsize>);
 
@@ -67,7 +109,7 @@ fn prepare(
     calls: Arc<AtomicUsize>,
 ) -> Result<SessionRun> {
     let mut session = Session::new(SessionConfig {
-        gameplan: workspace.path().join("gameplan.md").display().to_string(),
+        gameplan: HARNESS.into(),
         topic: "Save two notes with host approval.".into(),
         provider: Some(provider),
         model: Some("offline-model".into()),
@@ -78,10 +120,8 @@ fn prepare(
             workspace: Some(workspace.path().display().to_string()),
             ..AccessPolicy::new()
         }),
-        turn_delay: Duration::ZERO,
         ..SessionConfig::default()
     })?;
-    session.add_agent(Agent::new("Archivist"))?;
     session.add_contextual_tool(ContextToolSpec::new(
         "record_note",
         "Save a note after host confirmation.",
@@ -113,13 +153,12 @@ fn approval(run: &mut SessionRun) -> Result<ApprovalRequest> {
 }
 
 fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let workspace = Workspace::new("resume-approval")?;
-    workspace.write("gameplan.md", GAMEPLAN)?;
+    let workspace = Workspace::new()?;
     let calls = Arc::new(AtomicUsize::new(0));
     let first_provider = Scripted::new(&[CALLS]);
     let mut run = prepare(&workspace, first_provider.clone(), calls.clone())?;
     run.step(RunInput::SelectAgent {
-        agent: "Archivist".into(),
+        agent: "archivist".into(),
         instruction: "Save both notes.".into(),
     })?;
 
@@ -168,7 +207,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     assert!(outcome.diagnostics.valid);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert_eq!(resumed_provider.calls(), 1);
-    let memory = std::fs::read_to_string(workspace.path().join("memory.md"))?;
+    let memory = fs::read_to_string(workspace.path().join("memory.md"))?;
     assert_eq!(memory.matches("Before the pause.").count(), 1);
     assert_eq!(memory.matches("After the resume.").count(), 1);
     println!("Two approved notes, each saved once. Workspace cleaned on exit.");

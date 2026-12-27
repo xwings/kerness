@@ -11,7 +11,7 @@ use serde_json::Value;
 use super::{lock, store_for, ApprovalMode, RunControl, Shared};
 use crate::access::{AccessManager, AccessRequest};
 use crate::error::{Error, Result};
-use crate::exec;
+use crate::exec::{self, CommandOutput};
 use crate::tooling::Arguments;
 
 /// Identity assigned by the engine, never read from model arguments.
@@ -203,15 +203,25 @@ impl ToolContext {
         self.shared.remember(self.identity.actor(), note)
     }
 
-    /// Run a command under this actor's policy. An external approval grants
-    /// only its exact command and resolved directory, once. Other unlisted
-    /// commands require their own declared preflight action.
+    /// Run a command under this actor's policy and return its stdout. An
+    /// external approval grants only its exact command and resolved directory,
+    /// once. Other unlisted commands require their own declared preflight action.
     pub fn run_command(
         &self,
         command: &str,
         cwd: Option<&Path>,
         timeout: Option<Duration>,
     ) -> Result<String> {
+        self.run_captured(command, cwd, timeout)
+            .map(|output| output.stdout)
+    }
+
+    pub(super) fn run_captured(
+        &self,
+        command: &str,
+        cwd: Option<&Path>,
+        timeout: Option<Duration>,
+    ) -> Result<CommandOutput> {
         self.check_live()?;
         let mut manager = self.manager();
         let cwd = cwd.unwrap_or_else(|| manager.workspace_for(self.identity.actor()));
@@ -237,7 +247,7 @@ impl ToolContext {
                     })));
             }
         }
-        let outcome = exec::run_command_cancellable(
+        let outcome = exec::run_captured(
             &manager,
             command,
             Some(&cwd),
@@ -245,7 +255,7 @@ impl ToolContext {
             self.identity.actor(),
             &|| self.is_cancelled(),
         );
-        super::log_command(
+        super::tools::log_command(
             self.shared.channel.as_ref(),
             command,
             self.identity.actor(),

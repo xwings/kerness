@@ -19,12 +19,18 @@ class ProviderError(KernessError):
 
 
 class ProviderHTTPError(ProviderError):
-    """HTTP error from the LLM provider."""
+    """HTTP error from the LLM provider.
 
-    def __init__(self, status_code: int, url: str, body: str = "") -> None:
+    ``retry_after`` is how many seconds the service asked to be left alone, or
+    ``None`` when it did not say.
+    """
+
+    def __init__(self, status_code: int, url: str, body: str = "",
+                 retry_after: int | None = None) -> None:
         self.status_code = status_code
         self.url = url
         self.body = body
+        self.retry_after = retry_after
         super().__init__(f"HTTP {status_code} from {url}: {body}")
 
     @property
@@ -51,6 +57,14 @@ class ProviderEmptyResponseError(ProviderError):
     """Provider returned an empty response."""
 
 
+class ProviderRefusedError(ProviderError):
+    """The model declined to answer.
+
+    Never retried: the request arrived and was read, so sending it again buys
+    the same answer.  Change the prompt, or ask another model.
+    """
+
+
 class SessionError(KernessError):
     """Error during session execution."""
 
@@ -69,6 +83,7 @@ __all__ = [
     "ProviderHTTPError",
     "ProviderNetworkError",
     "ProviderEmptyResponseError",
+    "ProviderRefusedError",
     "SessionError",
     "GameplanLoadError",
     "AccessDeniedError",

@@ -53,6 +53,10 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
+      # The crate as somebody would get it, built from nothing else.
+      - name: Package
+        run: cargo package -p kerness --locked
+
   msrv:
     name: Rust (MSRV 1.88)
     runs-on: ubuntu-latest
@@ -68,6 +72,21 @@ jobs:
       # that changed nothing here, and the failure names a crate we do not own.
       - name: Check
         run: cargo check --workspace --all-targets --locked
+
+  # The release builds a wheel for Windows, and a tag is the wrong moment to find
+  # out that it does not compile there.
+  windows:
+    name: Windows (compiles)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check
+        run: cargo check --workspace
 
   python:
     name: Python ${{ matrix.python }}

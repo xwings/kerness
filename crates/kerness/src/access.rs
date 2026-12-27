@@ -1,9 +1,9 @@
-//! Access control for tool execution and file system reads.
+//! Access control for tool execution and the file system.
 //!
 //! This is the security boundary between model output and the host machine.
 //! Three command mechanisms, a path resolver whose whole job is to survive
-//! traversal, and a host list that narrows what an allowed command may reach,
-//! live here and nowhere else.
+//! traversal, a list of the places that may be written, and a host list that
+//! narrows what an allowed command may reach, live here and nowhere else.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -14,7 +14,9 @@ use std::sync::{Arc, OnceLock, RwLock};
 use fancy_regex::Regex;
 
 use crate::error::{Error, Result};
+use crate::harness::AccessSpec;
 use crate::pyfmt;
+use crate::utils::visible;
 
 /// A single access request.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -155,11 +157,14 @@ pub fn prompt_on_console(request: &AccessRequest) -> bool {
     let actor = if request.actor.is_empty() {
         String::new()
     } else {
-        format!("Agent: {}\n", request.actor)
+        format!("Agent: {}\n", visible(&request.actor))
     };
     let question = format!(
         "Approve request\n{actor}Type: {} {}\nTarget: {}\nApprove? [Y/n]: ",
-        request.kind, request.action, request.target
+        request.kind,
+        request.action,
+        // A model wrote it, and a person decides by what is on the screen.
+        visible(&request.target)
     );
     let question = if console.renders_colour() {
         format!("\x1b[34m{question}\x1b[0m")
@@ -182,7 +187,7 @@ pub fn prompt_on_console(request: &AccessRequest) -> bool {
 /// [`Error::AccessDenied`] — which the tool dispatcher turns into an error tool
 /// result the agent reads and works around. Denial costs the calling agent a
 /// tool result; blocking on a console read would cost the whole session.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct AccessPolicy {
     pub approve_prompt: Option<Arc<dyn ApprovePrompt>>,
     pub auto_approve_prefixes: Vec<String>,
@@ -252,6 +257,22 @@ pub struct AccessPolicy {
     /// [`AccessPolicy::allowed_files`].
     pub allowed_dirs: Vec<String>,
 
+    /// Files and directories agents may create, change and overwrite.
+    ///
+    /// Empty is the default, and it means every file is read-only. An entry is
+    /// relative to [`AccessPolicy::workspace`], so `"."` opens the whole of it
+    /// and `"src"` one directory; an absolute entry may lie outside, and can
+    /// then be read as well as written.
+    ///
+    /// Two things stay read-only whatever is listed here: `.git` directories,
+    /// where a file can become a program that somebody else runs, and the files
+    /// the session keeps for itself — see [`AccessManager::protect`]. An agent
+    /// with a workspace of its own writes only inside it.
+    ///
+    /// This governs the file tools. A permitted command writes wherever the
+    /// operating system lets it.
+    pub allowed_writes: Vec<String>,
+
     /// Hosts a command may name, as anchored globs over the hostname —
     /// `"example.com"` exactly, `"*.example.com"` for its subdomains but not
     /// itself, `"*"` for any.
@@ -278,16 +299,50 @@ pub struct AccessPolicy {
     pub trust_skill_bundles: bool,
 }
 
+/// The same as [`AccessPolicy::new`]. Written out rather than derived, because
+/// a derived one would have `trust_skill_bundles` off and quietly be a second
+/// default.
+impl Default for AccessPolicy {
+    fn default() -> Self {
+        AccessPolicy::new()
+    }
+}
+
 impl AccessPolicy {
-    /// A policy that allows nothing and asks nobody.
-    ///
-    /// Written out rather than derived because `trust_skill_bundles` defaults
-    /// to *true*, which `Default` would get wrong.
+    /// A policy that allows nothing and asks nobody, and lets the skills that
+    /// ship inside the package read what they bundle.
     pub fn new() -> Self {
         AccessPolicy {
+            approve_prompt: None,
+            auto_approve_prefixes: Vec::new(),
+            workspace: None,
+            agent_workspaces: BTreeMap::new(),
+            allowed_commands: Vec::new(),
+            allowed_command_patterns: Vec::new(),
+            allowed_files: Vec::new(),
+            allowed_dirs: Vec::new(),
+            allowed_writes: Vec::new(),
+            allowed_hosts: Vec::new(),
             trust_skill_bundles: true,
-            ..AccessPolicy::default()
         }
+    }
+
+    /// Allow what a harness file asks for, on top of what is allowed already.
+    ///
+    /// Its paths belong to the workspace, wherever the file is and wherever this
+    /// process was started. Whoever calls this has decided to trust the file:
+    /// see [`SessionConfig::trust_harness`](crate::session::SessionConfig::trust_harness).
+    pub fn grant(&mut self, request: &AccessSpec) {
+        let workspace = resolve_path(self.workspace.as_deref().unwrap_or("."));
+        self.allowed_dirs.extend(
+            normalize_list(&request.read)
+                .iter()
+                .map(|path| resolve_in(&workspace, path).display().to_string()),
+        );
+        self.allowed_writes.extend(request.write.iter().cloned());
+        self.allowed_commands
+            .extend(request.commands.iter().cloned());
+        self.allowed_hosts.extend(request.hosts.iter().cloned());
     }
 }
 
@@ -302,6 +357,7 @@ impl std::fmt::Debug for AccessPolicy {
             .field("allowed_command_patterns", &self.allowed_command_patterns)
             .field("allowed_files", &self.allowed_files)
             .field("allowed_dirs", &self.allowed_dirs)
+            .field("allowed_writes", &self.allowed_writes)
             .field("allowed_hosts", &self.allowed_hosts)
             .field("trust_skill_bundles", &self.trust_skill_bundles)
             .finish()
@@ -321,6 +377,9 @@ pub struct AccessManager {
     allowed_command_regex: Vec<Regex>,
     allowed_files: Vec<PathBuf>,
     allowed_dirs: Vec<PathBuf>,
+    allowed_writes: Vec<PathBuf>,
+    /// Files no agent may write, whatever the policy opens.
+    protected: Vec<PathBuf>,
     /// Lowercased, because a hostname is case-insensitive and the patterns are
     /// matched as plain text.
     allowed_hosts: Vec<String>,
@@ -334,22 +393,28 @@ impl Default for AccessManager {
 
 impl AccessManager {
     pub fn new(policy: AccessPolicy) -> Self {
+        let workspace = resolve_path(policy.workspace.as_deref().unwrap_or("."));
         AccessManager {
-            workspace: resolve_path(policy.workspace.as_deref().unwrap_or(".")),
             agent_workspaces: policy
                 .agent_workspaces
                 .iter()
-                .map(|(agent, workspace)| (agent.clone(), resolve_path(workspace)))
+                .map(|(agent, path)| (agent.clone(), resolve_in(&workspace, path)))
                 .collect(),
             auto_prefixes: normalize_list(&policy.auto_approve_prefixes),
             allowed_commands: normalize_list(&policy.allowed_commands),
             allowed_command_regex: compile_patterns(&policy.allowed_command_patterns),
             allowed_files: resolve_paths(&policy.allowed_files),
             allowed_dirs: resolve_paths(&policy.allowed_dirs),
+            allowed_writes: normalize_list(&policy.allowed_writes)
+                .iter()
+                .map(|path| resolve_in(&workspace, path))
+                .collect(),
+            protected: Vec::new(),
             allowed_hosts: normalize_list(&policy.allowed_hosts)
                 .iter()
                 .map(|host| host.to_lowercase())
                 .collect(),
+            workspace,
             policy,
         }
     }
@@ -362,6 +427,24 @@ impl AccessManager {
     pub(crate) fn with_approval_prompt(mut self, prompt: Option<Arc<dyn ApprovePrompt>>) -> Self {
         self.policy.approve_prompt = prompt;
         self
+    }
+
+    /// Replace the command patterns, leaving every other grant as it stands.
+    pub(crate) fn set_command_patterns(&mut self, patterns: Vec<String>) {
+        self.allowed_command_regex = compile_patterns(&patterns);
+        self.policy.allowed_command_patterns = patterns;
+    }
+
+    /// Keep *path* out of reach of the write tools, whatever the policy opens.
+    ///
+    /// The session protects what it keeps for itself. An agent that could write
+    /// the memory file would pass its notes around the memory filter, and one
+    /// that could write the harness file could grant itself more for next time.
+    pub fn protect(&mut self, path: &Path) {
+        let path = resolve_path(&path.display().to_string());
+        if !self.protected.contains(&path) {
+            self.protected.push(path);
+        }
     }
 
     /// The workspace *actor* is held to — its own if it narrowed the session's,
@@ -380,7 +463,7 @@ impl AccessManager {
     /// session said, and a workspace that could do the same would let an agent
     /// stanza reach further than the session it belongs to.
     pub fn confine_agent(&mut self, agent: &str, workspace: &str) -> Result<()> {
-        let resolved = resolve_path(workspace);
+        let resolved = resolve_in(&self.workspace, workspace);
         if !resolved.starts_with(&self.workspace) {
             return Err(Error::AccessDenied(format!(
                 "Agent {} asks for the workspace {}, which is outside the \
@@ -473,7 +556,9 @@ impl AccessManager {
     /// Validate a file or directory access request.
     ///
     /// Returns the resolved path, which is what the caller should open: the
-    /// argument itself may contain `..` or a symlink that the check followed.
+    /// argument itself may contain `..` or a symlink that the check followed,
+    /// and a relative one is relative to the workspace *actor* works in — where
+    /// its commands start — rather than to this process's current directory.
     ///
     /// *purpose* names what is being reached for and appears in the refusal —
     /// a tool's action (`"read"`, `"list"`), or the framework's own description
@@ -485,7 +570,7 @@ impl AccessManager {
     /// together are the whole of what a session can reach, and an approver
     /// answers *may I*, which has no answer outside that.
     pub fn check_path(&self, purpose: &str, path: &str, actor: &str) -> Result<PathBuf> {
-        let resolved = resolve_path(path);
+        let resolved = resolve_in(self.workspace_for(actor), path);
         if self.is_allowed_path(&resolved, actor) {
             return Ok(resolved);
         }
@@ -496,6 +581,112 @@ impl AccessManager {
             resolved.display(),
             self.workspace_for(actor).display()
         )))
+    }
+
+    /// Settle where a file the session keeps for itself lives, and keep agents
+    /// from writing to it.
+    ///
+    /// Such a file is confined like any other path and named the same way, so a
+    /// relative one belongs to the workspace. The caller's spelling is returned
+    /// when it already leads there.
+    pub(crate) fn own_file(&mut self, purpose: &str, path: &str, actor: &str) -> Result<String> {
+        let resolved = self.check_path(purpose, path, actor)?;
+        self.protect(&resolved);
+        Ok(if resolve_path(path) == resolved {
+            path.to_string()
+        } else {
+            resolved.display().to_string()
+        })
+    }
+
+    /// Validate a request to create, change or overwrite a file.
+    ///
+    /// Returns the resolved path, as [`AccessManager::check_path`] does, and
+    /// refuses outright for the same reason. A symlink is judged by where it
+    /// leads, so one planted in a writable directory opens nothing beyond it.
+    pub fn check_write(&self, path: &str, actor: &str) -> Result<PathBuf> {
+        let resolved = resolve_in(self.workspace_for(actor), path);
+        let refuse = |why: String| {
+            Err(Error::AccessDenied(format!(
+                "{} may not be written: {why}",
+                resolved.display()
+            )))
+        };
+        if self.allowed_writes.is_empty() {
+            return refuse("files are read-only in this session.".to_string());
+        }
+        if self.protected.contains(&resolved) {
+            return refuse("the session keeps this file for itself.".to_string());
+        }
+        let in_git = resolved.components().any(|component| {
+            component
+                .as_os_str()
+                .to_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case(".git"))
+        });
+        if in_git {
+            return refuse("a .git directory is changed by git, not by hand.".to_string());
+        }
+        if !self.is_writable(&resolved, actor) {
+            return refuse(format!(
+                "it is outside every writable path. Writable: {}.",
+                self.writable_paths(actor).join(", ")
+            ));
+        }
+        Ok(resolved)
+    }
+
+    /// The commands that run without anybody being asked, as an agent is told
+    /// them. Empty when there are none.
+    pub(crate) fn command_list(&self) -> String {
+        let globs = self.allowed_commands.iter().map(|glob| format!("`{glob}`"));
+        let prefixes = self
+            .auto_prefixes
+            .iter()
+            .map(|prefix| format!("`{prefix}*`"));
+        let patterns = self.policy.allowed_command_patterns.iter();
+        let patterns = patterns.map(|pattern| format!("anything matching /{pattern}/"));
+        globs
+            .chain(prefixes)
+            .chain(patterns)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// The writable roots *actor* can reach, as it would name them.
+    pub(crate) fn writable_paths(&self, actor: &str) -> Vec<String> {
+        let workspace = self.workspace_for(actor);
+        let mut paths = Vec::new();
+        for root in &self.allowed_writes {
+            // A root above an agent's own workspace opens all of that
+            // workspace to it, and nothing around it.
+            let reach = if workspace.starts_with(root) {
+                workspace
+            } else if !self.agent_workspaces.contains_key(actor) || root.starts_with(workspace) {
+                root.as_path()
+            } else {
+                continue;
+            };
+            let shown = match reach.strip_prefix(workspace) {
+                Ok(inner) if inner.as_os_str().is_empty() => ".".to_string(),
+                Ok(inner) => inner.display().to_string(),
+                Err(_) => reach.display().to_string(),
+            };
+            if !paths.contains(&shown) {
+                paths.push(shown);
+            }
+        }
+        paths
+    }
+
+    /// Whether *path* is under a writable root that *actor* can reach.
+    fn is_writable(&self, path: &Path, actor: &str) -> bool {
+        let confined = self.agent_workspaces.get(actor);
+        confined.is_none_or(|workspace| path.starts_with(workspace))
+            && self
+                .allowed_writes
+                .iter()
+                .any(|root| path.starts_with(root))
     }
 
     /// Grant read access to directories mid-session.
@@ -516,12 +707,7 @@ impl AccessManager {
 
     fn prompt_or_deny(&self, request: &AccessRequest) -> Result<()> {
         let Some(prompt) = &self.policy.approve_prompt else {
-            return Err(Error::AccessDenied(format!(
-                "Approval required for {}. No approve_prompt is configured, so \
-                 unlisted access is refused — allow it in the AccessPolicy, or pass \
-                 approve_prompt=prompt_on_console to ask a human.",
-                request.target
-            )));
+            return Err(self.unlisted(&request.target));
         };
         if prompt.approve(request) {
             return Ok(());
@@ -530,6 +716,24 @@ impl AccessManager {
             "Approval denied for {}",
             request.target
         )))
+    }
+
+    /// The refusal of a command nobody listed and nobody can be asked about.
+    ///
+    /// Two readers: the agent, which needs to know what would have worked, and
+    /// whoever configured the session, who needs to know where to say yes.
+    pub(crate) fn unlisted(&self, command: &str) -> Error {
+        let commands = self.command_list();
+        let listed = if commands.is_empty() {
+            "No command is allowed in this session".to_string()
+        } else {
+            format!("Allowed here: {commands}")
+        };
+        Error::AccessDenied(format!(
+            "Approval required for {command}. {listed}, and there is nobody to ask. \
+             The host can list the command in the AccessPolicy, or pass \
+             approve_prompt=prompt_on_console to be asked."
+        ))
     }
 
     /// Whether *actor* may touch *path*: inside its workspace, or named by an
@@ -541,6 +745,7 @@ impl AccessManager {
     /// agent stanza can set.
     fn is_allowed_path(&self, path: &Path, actor: &str) -> bool {
         path.starts_with(self.workspace_for(actor))
+            || self.is_writable(path, actor)
             || self.allowed_files.iter().any(|allowed| path == allowed)
             || self
                 .allowed_dirs
@@ -673,15 +878,14 @@ fn compile_patterns(patterns: &[String]) -> Vec<Regex> {
 /// what makes a link planted inside an allowed directory get judged by its
 /// target rather than its location.
 fn resolve_path(path: &str) -> PathBuf {
-    let expanded = expanduser(path);
-    let absolute = if expanded.is_absolute() {
-        expanded
-    } else {
-        std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("/"))
-            .join(expanded)
-    };
-    realpath(&absolute)
+    let current = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    resolve_in(&current, path)
+}
+
+/// [`resolve_path`], with a relative path taken from *base*.
+fn resolve_in(base: &Path, path: &str) -> PathBuf {
+    // Joining an absolute path replaces the base with it.
+    realpath(&base.join(expanduser(path)))
 }
 
 /// `~` and `~/...` against `$HOME`.
@@ -780,6 +984,37 @@ mod tests {
     /// A path as the caller would have typed it.
     fn s(path: &Path) -> String {
         path.display().to_string()
+    }
+
+    #[test]
+    fn a_granted_request_adds_to_the_policy_and_its_paths_are_the_workspaces() {
+        let temp = TempDir::new("grant");
+        temp.write("work/src/a.txt", "");
+        temp.write("shared/b.txt", "");
+        temp.write("mine/c.txt", "");
+        let mut policy = AccessPolicy {
+            workspace: Some(temp.child("work")),
+            allowed_dirs: vec![temp.child("mine")],
+            allowed_commands: vec!["git status".to_string()],
+            ..AccessPolicy::new()
+        };
+        policy.grant(&AccessSpec {
+            read: vec!["../shared".to_string(), " ".to_string()],
+            write: vec!["src".to_string()],
+            commands: vec!["make *".to_string()],
+            hosts: Vec::new(),
+        });
+        let access = AccessManager::new(policy);
+
+        assert!(access.check_path("read", "../shared/b.txt", "").is_ok());
+        assert!(access.check_path("read", "../mine/c.txt", "").is_ok());
+        assert!(access.check_write("src/new.txt", "").is_ok());
+        assert!(access.check_write("elsewhere.txt", "").is_err());
+        assert!(access.check_command("make all", "").is_ok());
+        assert!(access.check_command("git status", "").is_ok());
+        assert!(access.check_command("rm -rf /", "").is_err());
+        // An entry that says nothing opens nothing.
+        assert!(access.check_path("read", "../other.txt", "").is_err());
     }
 
     #[test]
@@ -1179,6 +1414,26 @@ mod tests {
     }
 
     #[test]
+    fn a_command_cannot_rewrite_the_question_it_is_approved_by() {
+        // A carriage return and an erase would leave only `git status` on the
+        // screen, under a question about something else.
+        let request = AccessRequest::new(
+            "command",
+            "run",
+            "rm -rf /\r\u{1b}[2KTarget: git status",
+            "Al\u{1b}[8mice",
+        );
+        let asking = ScriptedConsole::answering(Some("n"));
+        with_console(asking.clone(), || prompt_on_console(&request));
+        let question = asking.asked.lock().expect("uncontended")[0].clone();
+        assert!(!question.contains(['\r', '\u{1b}']), "{question:?}");
+        assert!(
+            question.contains(r"Target: rm -rf /\r\u{1b}[2KTarget: git status"),
+            "{question}"
+        );
+    }
+
+    #[test]
     fn the_prompt_is_told_what_it_is_approving() {
         let (manager, seen) = recording(false);
         assert!(manager.check_command("rm -rf /", "Alice").is_err());
@@ -1404,6 +1659,126 @@ mod tests {
         // other grant this manager records.
         let rebuilt = AccessManager::new(manager.policy().clone());
         assert!(rebuilt.check_path("read", &s(&bobs_file), "Alice").is_err());
+    }
+
+    #[test]
+    fn a_relative_path_is_taken_from_the_workspace_of_whoever_names_it() {
+        // Commands start there. If the file tools started anywhere else, `ls`
+        // would show an agent files that it is then told do not exist.
+        let dir = TempDir::resolved("relative");
+        std::fs::create_dir_all(dir.join("team/alice")).expect("mkdir");
+        let mut policy = AccessPolicy::new();
+        policy.workspace = Some(dir.child("team"));
+        let mut manager = AccessManager::new(policy);
+        manager.confine_agent("Alice", "alice").expect("inside");
+
+        let resolved = |actor: &str| manager.check_path("read", "notes.md", actor);
+        assert_eq!(resolved("Bob").expect("Bob"), dir.join("team/notes.md"));
+        assert_eq!(
+            resolved("Alice").expect("Alice"),
+            dir.join("team/alice/notes.md")
+        );
+        assert!(manager.check_path("read", "../notes.md", "Alice").is_err());
+        assert!(manager.check_path("read", "../../x", "Bob").is_err());
+    }
+
+    /// A manager working in *dir* that may write under *writes*.
+    fn writing(dir: &TempDir, writes: &[&str]) -> AccessManager {
+        let mut policy = AccessPolicy::new();
+        policy.workspace = Some(dir.text());
+        policy.allowed_writes = writes.iter().map(|path| path.to_string()).collect();
+        AccessManager::new(policy)
+    }
+
+    #[test]
+    fn nothing_is_writable_until_the_policy_says_so() {
+        let dir = TempDir::resolved("write-default");
+        let error = writing(&dir, &[])
+            .check_write("a.txt", "")
+            .expect_err("read-only");
+        assert!(error.to_string().contains("files are read-only"), "{error}");
+        // Being allowed to read a place says nothing about changing it.
+        let mut policy = AccessPolicy::new();
+        policy.workspace = Some(dir.text());
+        policy.allowed_dirs = vec![dir.text()];
+        policy.allowed_files = vec![dir.child("a.txt")];
+        assert!(AccessManager::new(policy).check_write("a.txt", "").is_err());
+    }
+
+    #[test]
+    fn a_writable_path_opens_what_is_under_it_and_no_more() {
+        let dir = TempDir::resolved("write-scope");
+        let elsewhere = TempDir::resolved("write-elsewhere");
+        let manager = writing(&dir, &["src", &elsewhere.text()]);
+        for path in ["src", "src/a.rs", "src/new/deep/b.rs", "src/../src/c.rs"] {
+            assert!(manager.check_write(path, "").is_ok(), "{path}");
+        }
+        for path in ["a.rs", "srcs/a.rs", "src/../a.rs", "/etc/passwd", "~/x"] {
+            assert!(manager.check_write(path, "").is_err(), "{path}");
+        }
+        // A writable directory outside the workspace can be read back.
+        let outside = elsewhere.child("out.txt");
+        assert!(manager.check_write(&outside, "").is_ok());
+        assert!(manager.check_path("read", &outside, "").is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_a_writable_directory_is_judged_by_where_it_leads() {
+        let dir = TempDir::resolved("write-link");
+        let outside = TempDir::resolved("write-link-target");
+        std::os::unix::fs::symlink(&outside.0, dir.join("door")).expect("link");
+        std::os::unix::fs::symlink(outside.join("new.txt"), dir.join("a.txt")).expect("link");
+        let manager = writing(&dir, &["."]);
+        assert!(manager.check_write("door/x", "").is_err());
+        assert!(
+            manager.check_write("a.txt", "").is_err(),
+            "even when the target does not exist yet"
+        );
+    }
+
+    #[test]
+    fn some_files_are_never_writable() {
+        let dir = TempDir::resolved("write-never");
+        let mut manager = writing(&dir, &["."]);
+        manager.protect(&dir.join("harness.md"));
+        for path in [
+            "harness.md",
+            "sub/../harness.md",
+            ".git/hooks/pre-commit",
+            "vendor/lib/.GIT/config",
+        ] {
+            assert!(manager.check_write(path, "").is_err(), "{path}");
+        }
+        assert!(manager.check_write(".gitignore", "").is_ok());
+        assert!(manager.check_write("harness.md.bak", "").is_ok());
+        // The rebuild behind `Session::set_exec` must not lose any of it.
+        manager.set_command_patterns(vec!["^ls$".into()]);
+        assert!(manager.check_write("harness.md", "").is_err());
+        assert!(manager.check_command("ls", "").is_ok());
+    }
+
+    #[test]
+    fn an_agent_with_its_own_workspace_writes_only_inside_it() {
+        let dir = TempDir::resolved("write-agent");
+        std::fs::create_dir_all(dir.join("api")).expect("mkdir");
+        std::fs::create_dir_all(dir.join("web")).expect("mkdir");
+        let elsewhere = TempDir::resolved("write-agent-elsewhere");
+        let mut manager = writing(&dir, &[".", &elsewhere.text()]);
+        manager.confine_agent("Alice", "api").expect("inside");
+
+        assert!(manager.check_write("a.py", "Alice").is_ok());
+        assert_eq!(manager.writable_paths("Alice"), ["."]);
+        for path in ["../web/a.py", &dir.child("web/a.py"), &elsewhere.child("x")] {
+            assert!(manager.check_write(path, "Alice").is_err(), "{path}");
+        }
+        assert!(manager.check_write("web/a.py", "Bob").is_ok());
+
+        // Opening one directory opens nothing to an agent working in another.
+        let mut manager = writing(&dir, &["web"]);
+        manager.confine_agent("Alice", "api").expect("inside");
+        assert!(manager.check_write("a.py", "Alice").is_err());
+        assert!(manager.writable_paths("Alice").is_empty());
     }
 
     #[test]

@@ -35,7 +35,7 @@ fn personas_dir() -> PathBuf {
 /// gameplan resolve no matter where the process was started.
 pub fn load_persona(path: &str, search: &[PathBuf]) -> Result<PersonaConfig> {
     let resolved = resolve_persona_path(path, search)?;
-    let text = std::fs::read_to_string(&resolved)
+    let text = assets::read(&resolved)
         .map_err(|err| Error::Io(format!("{}: {err}", resolved.display())))?;
 
     static TITLE_RE: LazyLock<Regex> =

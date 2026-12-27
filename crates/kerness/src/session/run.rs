@@ -8,23 +8,31 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::outcome;
+use super::tools::{command_call, COMMAND_TOOL};
 use super::{
-    as_values, lock, ApprovalMode::External, PreflightAction, ResultDiagnostics, ResultValidation,
-    Session, SessionResult, ToolContext, ToolIdentity,
+    as_values, lock, mirror, ApprovalMode::External, PreflightAction, ResultDiagnostics,
+    ResultValidation, Session, SessionResult, ToolContext, ToolIdentity,
 };
 use crate::access::AccessRequest;
+use crate::agent::Agent;
 use crate::agent_runtime::{AgentRunner, AgentTurn};
+use crate::compaction::CHARS_PER_TOKEN;
 use crate::error::{Error, Result};
 use crate::jsonschema::validate_arguments;
 use crate::orchestrator::{LoopAction, LoopTurnKind, OrchestratorLoop};
+use crate::outcome;
 use crate::sessionfile::{save_snapshot, SessionSnapshot};
+use crate::stream::{pause, stop_check, with_stop, StopCheck};
 use crate::tooling::{ToolCall, INVALID_CALL};
-use crate::toolkit::ToolResult;
+use crate::toolkit::{clip, ToolResult, MAX_RESULT_CHARS};
 use crate::usage::{BudgetExceeded, RunBudget, TokenPricing, UsageCollector, UsageLedger};
 
+mod again;
 mod batch;
+mod live;
 use batch::BatchState;
+use live::narrate;
+pub use live::{RunDelta, RunDeltaSink};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -42,16 +50,56 @@ pub enum ApprovalMode {
     External,
 }
 
-/// A cancellation flag independent of a borrow of the run. Cancellation is
-/// cooperative: arbitrary synchronous providers and handlers may block.
+/// A cancellation flag independent of a borrow of the run.
+///
+/// A command is stopped, and an answer that was asked for is no longer waited
+/// for, whether it comes from a model or from an MCP server. A provider or a
+/// handler of the host is waited for, unless it asks
+/// [`stopped`](crate::stream::stopped) now and then. Taking the run up again
+/// clears the flag.
 #[derive(Clone, Default)]
-pub struct RunControl(Arc<AtomicBool>);
+pub struct RunControl(Arc<Wish>);
+
+#[derive(Default)]
+struct Wish {
+    cancelled: AtomicBool,
+    /// Who else may want the run to stop.
+    also: Option<StopCheck>,
+}
+
 impl RunControl {
-    pub fn cancel(&self) {
-        self.0.store(true, Ordering::Release);
+    /// For a run that is started here, which ends with whatever it is part of:
+    /// a tool of another run, or a host that says so in its own way. See
+    /// [`with_stop`].
+    fn here() -> Self {
+        RunControl(Arc::new(Wish {
+            cancelled: AtomicBool::new(false),
+            also: stop_check(),
+        }))
     }
+
+    pub fn cancel(&self) {
+        self.0.cancelled.store(true, Ordering::Release);
+    }
+
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        // An interpreter tells of a signal once and on one thread only, so what
+        // is heard on one is kept for the others.
+        if !self.0.cancelled.load(Ordering::Acquire)
+            && self.0.also.as_ref().is_some_and(|ask| ask())
+        {
+            self.cancel();
+        }
+        self.0.cancelled.load(Ordering::Acquire)
+    }
+
+    fn clear(&self) {
+        self.0.cancelled.store(false, Ordering::Release);
+    }
+
+    fn check(&self) -> StopCheck {
+        let control = self.clone();
+        Arc::new(move || control.is_cancelled())
     }
 }
 
@@ -72,14 +120,31 @@ where
 #[derive(Clone, Default)]
 pub struct RunOptions {
     pub mode: RunMode,
+    /// The handle that cancels the run, for a host that wants to hold it before
+    /// there is one: getting ready can take a while where MCP servers have to be
+    /// started. `None` makes a new one, which also heeds what is asked where the
+    /// run is started. See [`SessionRun::control`] and
+    /// [`with_stop`](crate::stream::with_stop).
+    pub control: Option<RunControl>,
     pub approvals: ApprovalMode,
     pub budget: RunBudget,
     pub pricing: Vec<TokenPricing>,
     pub event_sink: Option<Arc<dyn EventSink>>,
+    /// Hears every reply while it is written. `None` asks no provider to
+    /// stream.
+    pub delta_sink: Option<RunDeltaSink>,
     pub result_validation: ResultValidation,
     /// Host version for providers/handlers whose implementation cannot be
     /// serialized. Change it when their contract changes between resumes.
     pub binding_version: String,
+    /// Take up a saved run under this session's setup where that is not the one
+    /// it was saved with: an edited harness file, another model, other options.
+    /// What was said stays; a turn that was open and written for the old setup is
+    /// taken again. Left off, a difference is an error that names it.
+    ///
+    /// Limits, prices and permissions need no asking. They are always the
+    /// current ones.
+    pub adapt: bool,
 }
 impl RunOptions {
     pub(super) fn legacy() -> Self {
@@ -216,6 +281,24 @@ pub struct RunEvent {
     pub event: RunEventKind,
 }
 
+/// How often in a row a request that was too long is made shorter and sent
+/// again. Every time it is half of what was refused.
+const MAX_REFUSALS: u32 = 3;
+
+/// Up to version 0.1.2 a saved turn says only whether there was a refusal.
+fn refusals<'de, D: serde::Deserializer<'de>>(saved: D) -> std::result::Result<u32, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Saved {
+        Whether(bool),
+        HowOften(u32),
+    }
+    Ok(match Saved::deserialize(saved)? {
+        Saved::Whether(refused) => refused.into(),
+        Saved::HowOften(times) => times,
+    })
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ActiveTurn {
@@ -227,7 +310,9 @@ struct ActiveTurn {
     base_prompt: String,
     state: Option<AgentTurn>,
     needs_fit: bool,
-    overflow_retry: bool,
+    /// How often in a row this turn's request has been refused as too long.
+    #[serde(alias = "overflow_retry", deserialize_with = "refusals")]
+    refusals: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     loaded_skills: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -300,6 +385,8 @@ pub struct SessionRun {
     intent: Option<ActionIntent>,
     events: Vec<RunEvent>,
     sink_failed: bool,
+    /// The open turns were written for another setup and have to start over.
+    outdated: bool,
     terminal: Option<RunOutcome>,
     closing: Option<ClosingState>,
 }
@@ -307,7 +394,19 @@ pub struct SessionRun {
 impl SessionRun {
     pub(super) fn new(mut session: Session, options: RunOptions, legacy: bool) -> Result<Self> {
         let usage = UsageCollector::new(options.budget.clone(), options.pricing.clone())?;
-        let scheduler = match session.prepare(options.mode, legacy) {
+        // Before anything is prepared, because which tools are worth offering
+        // turns on it.
+        let approvable = options.approvals == External
+            || lock(&session.shared.access)
+                .policy()
+                .approve_prompt
+                .is_some();
+        session
+            .shared
+            .approvable
+            .store(approvable, Ordering::Release);
+        let control = options.control.clone().unwrap_or_else(RunControl::here);
+        let scheduler = match session.prepare(options.mode, legacy, &control) {
             Ok(scheduler) => scheduler,
             Err(error) => {
                 if session.store_open {
@@ -333,7 +432,7 @@ impl SessionRun {
             session,
             scheduler,
             options,
-            control: RunControl::default(),
+            control,
             usage,
             run_id,
             turn_id: 0,
@@ -348,6 +447,7 @@ impl SessionRun {
             intent: None,
             events: Vec::new(),
             sink_failed: false,
+            outdated: false,
             terminal: None,
             closing: None,
         };
@@ -367,6 +467,11 @@ impl SessionRun {
     }
     pub fn outcome(&self) -> Option<&RunOutcome> {
         self.terminal.as_ref()
+    }
+    /// Who is seated, with every option settled: the model each one runs on,
+    /// what it may use, where it works.
+    pub fn agents(&self) -> &[Agent] {
+        &self.session.agents
     }
     pub fn usage(&self) -> UsageLedger {
         self.usage.snapshot()
@@ -399,7 +504,14 @@ impl SessionRun {
         )
     }
 
+    /// Do the next thing there is to do, and say how the run stands after it.
     pub fn step(&mut self, input: RunInput) -> Result<StepOutcome> {
+        // Whatever a provider, a handler or a store waits for in here is given up
+        // together with the run.
+        with_stop(self.control.check(), || self.proceed(input))
+    }
+
+    fn proceed(&mut self, input: RunInput) -> Result<StepOutcome> {
         if let Some(outcome) = &self.terminal {
             return if matches!(input, RunInput::Continue) {
                 Ok(StepOutcome::Finished {
@@ -411,6 +523,11 @@ impl SessionRun {
         }
         if self.control.is_cancelled() {
             return self.finish(RunReason::Cancelled, None, None);
+        }
+        if std::mem::take(&mut self.outdated) {
+            if let Err(error) = self.drop_open_turns() {
+                return self.finish(RunReason::Failed, Some(error), None);
+            }
         }
         if let Err(error) = self.apply_input(input) {
             if let Some(budget) = self.usage.blocked_reason() {
@@ -441,7 +558,11 @@ impl SessionRun {
         }
     }
 
-    pub(super) fn run_to_completion(&mut self) -> Result<RunOutcome> {
+    /// Go on until the run is over, however it ends.
+    ///
+    /// A run that needs an answer of the host cannot be had this way, which is an
+    /// error and leaves it where it is: [`SessionRun::step`] takes the answer.
+    pub fn run(&mut self) -> Result<RunOutcome> {
         loop {
             match self.step(RunInput::Continue)? {
                 StepOutcome::Finished { outcome } => return Ok(outcome),
@@ -595,9 +716,8 @@ impl SessionRun {
                     PreflightAction::Confirm { description } => ("tool", description.as_str()),
                 };
                 if prompt.is_none() {
-                    let result = tool_error(&request.call.name, &format!(
-                        "Approval required for {target}. No approve_prompt is configured, so unlisted access is refused — allow it in the AccessPolicy, or pass approve_prompt=prompt_on_console to ask a human."
-                    ));
+                    let refusal = lock(&self.session.shared.access).unlisted(target);
+                    let result = tool_error(&request.call.name, &refusal.to_string());
                     self.accept_tool_result(&request.identity, result)?;
                     return Ok(StepOutcome::Progress);
                 }
@@ -733,10 +853,11 @@ impl SessionRun {
             .iter()
             .find(|agent| agent.name == name)
             .ok_or_else(|| Error::session(format!("Unknown agent: {name}")))?;
-        let base_prompt = if kind == LoopTurnKind::Participant {
-            if !agent.is_participant() {
-                return Err(Error::session("Select a participant agent."));
-            }
+        if kind == LoopTurnKind::Participant && !agent.is_participant() {
+            return Err(Error::session("Select a participant agent."));
+        }
+        // A session without an orchestrator is closed by a participant.
+        let base_prompt = if agent.is_participant() {
             self.session.participant_prompt(agent)?
         } else {
             self.session.orch_prompt.clone()
@@ -758,12 +879,12 @@ impl SessionRun {
             instruction: if kind == LoopTurnKind::Closing {
                 None
             } else {
-                instruction
+                instruction.filter(|text| !text.is_empty())
             },
             base_prompt,
             state: None,
             needs_fit: true,
-            overflow_retry: false,
+            refusals: 0,
             loaded_skills: Vec::new(),
             exchanges: Vec::new(),
             activation: lock(&self.session.shared.activation).clone(),
@@ -790,22 +911,25 @@ impl SessionRun {
                 .ok()
                 .or_else(|| self.session.agents.first().cloned())
                 .unwrap();
+            let refused = active.state.as_ref().map(AgentTurn::size);
             let fitted = collector.with_scope(&summarizer.name, "compaction", || {
-                self.session.fit_conversation(
-                    &agent,
-                    &active.base_prompt,
-                    if active.overflow_retry {
-                        super::OVERFLOW_RETRY_FRACTION
-                    } else {
-                        1.0
-                    },
-                )
+                let prompt = &active.base_prompt;
+                let Some(size) = refused else {
+                    return self.session.fit_conversation(&agent, prompt, 1.0);
+                };
+                self.session.heed_refusal(&agent, prompt, size)?;
+                self.session
+                    .fit_conversation(&agent, prompt, super::OVERFLOW_RETRY_FRACTION)
             });
             fitted?;
-            let history = as_values(&self.session.conversation.render());
+            let history = as_values(&self.session.conversation.render(&agent.name));
             let mut turn = match active.state {
                 Some(mut turn) => {
+                    // What the provider refused is the only measure of what it
+                    // will take.
+                    let half = turn.size() / 2;
                     turn.replace_history(&history)?;
+                    turn.relieve(half, half);
                     turn
                 }
                 None => AgentTurn::new(
@@ -818,6 +942,10 @@ impl SessionRun {
             };
             self.record_exchanges(&mut turn);
             let current = self.active.as_mut().unwrap();
+            if refused.is_some_and(|size| turn.size() >= size) {
+                // There was nothing to take out, so the next answer is final.
+                current.refusals = MAX_REFUSALS;
+            }
             current.state = Some(turn);
             current.needs_fit = false;
             self.checkpoint()?;
@@ -833,6 +961,7 @@ impl SessionRun {
         if let Some(call) = turn.pending_call().cloned() {
             return self.tool_step(call);
         }
+        self.make_room(&agent, &active.base_prompt, &mut turn)?;
         self.emit(RunEventKind::ProviderStarted {
             actor: agent.name.clone(),
             purpose: active.purpose.clone(),
@@ -856,23 +985,31 @@ impl SessionRun {
         )
         .with_tools(move || advertising.active_tools())
         .with_strict_errors();
-        let result = self
-            .usage
-            .with_scope(&agent.name, &active.purpose, || runner.advance(&mut turn));
+        let result = self.usage.with_scope(&agent.name, &active.purpose, || {
+            narrate(
+                &self.control,
+                self.options.delta_sink.as_ref(),
+                active.id,
+                &agent.name,
+                &active.purpose,
+                || runner.advance(&mut turn),
+            )
+        });
         drop(runner);
         self.record_exchanges(&mut turn);
         self.active.as_mut().unwrap().state = Some(turn);
         match result {
-            Err(error) if error.is_context_overflow() && !active.overflow_retry => {
+            Err(error) if error.is_context_overflow() && active.refusals < MAX_REFUSALS => {
                 let current = self.active.as_mut().unwrap();
-                current.overflow_retry = true;
+                current.refusals += 1;
                 current.needs_fit = true;
             }
             Err(error) => {
                 self.checkpoint()?;
                 return Err(error);
             }
-            Ok(_) => {}
+            // A long turn may outgrow the window more than once.
+            Ok(_) => self.active.as_mut().unwrap().refusals = 0,
         }
         self.checkpoint()?;
         self.emit(RunEventKind::ProviderFinished {
@@ -880,6 +1017,29 @@ impl SessionRun {
             purpose: active.purpose,
         })?;
         Ok(StepOutcome::Progress)
+    }
+
+    /// Take tool results out of a turn that is about to outgrow its model.
+    fn make_room(&mut self, agent: &Agent, base_prompt: &str, turn: &mut AgentTurn) -> Result<()> {
+        // Measuring the prompt means assembling it, which is only worth it for
+        // a turn that has grown large.
+        if turn.size() < self.session.context_ceiling(agent) / 2 {
+            return Ok(());
+        }
+        let room = self.session.room_for(agent, base_prompt)?;
+        if turn.size() <= room {
+            return Ok(());
+        }
+        // Down to half, because every clearing costs the provider's cache of
+        // the turn, and one that only just made room would be due again at once.
+        let changed = turn.relieve(room / 2, room);
+        if changed > 0 {
+            self.session.emit_system(&format!(
+                "Cleared or shortened {changed} tool result(s) of {} to stay within its context.",
+                agent.name
+            ))?;
+        }
+        Ok(())
     }
 
     fn tool_step(&mut self, call: ToolCall) -> Result<StepOutcome> {
@@ -919,9 +1079,9 @@ impl SessionRun {
         if self.approval.is_none() {
             let action = if let Some(handler) = self.session.contextual_tools.get(&call.name) {
                 handler.preflight(&call.arguments, &identity)
-            } else if call.name == "cmd" {
+            } else if call.name == COMMAND_TOOL {
                 Ok(Some(PreflightAction::Command {
-                    command: super::argument(&call.arguments, "command"),
+                    command: command_call(&call.arguments).0,
                     cwd: None,
                 }))
             } else {
@@ -985,12 +1145,11 @@ impl SessionRun {
                 .with_scope(identity.actor(), &format!("tool {}", call.name), || {
                     if let Some(handler) = self.session.contextual_tools.get(&call.name) {
                         handler.call(&call.arguments, &context)
-                    } else if call.name == "cmd" {
-                        context.run_command(
-                            &super::argument(&call.arguments, "command"),
-                            None,
-                            Some(crate::exec::DEFAULT_TIMEOUT),
-                        )
+                    } else if call.name == COMMAND_TOOL {
+                        let (command, timeout) = command_call(&call.arguments);
+                        context
+                            .run_captured(&command, None, Some(timeout))
+                            .map(|output| output.for_agent())
                     } else {
                         let spec = spec.unwrap();
                         spec.handler.call(
@@ -1004,7 +1163,7 @@ impl SessionRun {
                     }
                 });
         drop(lease);
-        let result = match called {
+        let mut result = match called {
             Ok(content) => ToolResult {
                 name: call.name,
                 content,
@@ -1012,8 +1171,20 @@ impl SessionRun {
             },
             Err(error) => tool_error(&call.name, &error.to_string()),
         };
+        result.content = clip(result.content, self.result_limit(identity.actor()));
         self.accept_tool_result(&identity, result)?;
         Ok(StepOutcome::Progress)
+    }
+
+    /// Characters one tool result may put in front of *actor*: a quarter of
+    /// what its model holds, so that a small window is not spent on one call.
+    fn result_limit(&self, actor: &str) -> usize {
+        let agents = &self.session.agents;
+        let agent = agents.iter().find(|agent| agent.name == actor);
+        agent.map_or(MAX_RESULT_CHARS, |agent| {
+            let window = self.session.context_ceiling(agent) * CHARS_PER_TOKEN;
+            (window / 4).min(MAX_RESULT_CHARS)
+        })
     }
 
     fn preflight(
@@ -1059,12 +1230,13 @@ impl SessionRun {
             .as_ref()
             .ok_or_else(|| Error::session("No turn state."))?
             .clone();
-        let denied_command = (self.intent.is_none() && result.name == "cmd" && result.is_error)
-            .then(|| {
-                turn.pending_call()
-                    .map(|call| super::argument(&call.arguments, "command"))
-            })
-            .flatten();
+        let denied_command =
+            (self.intent.is_none() && result.name == COMMAND_TOOL && result.is_error)
+                .then(|| {
+                    turn.pending_call()
+                        .map(|call| command_call(&call.arguments).0)
+                })
+                .flatten();
         turn.accept_tool_result(result.clone())?;
         self.record_exchanges(&mut turn);
         self.active.as_mut().unwrap().state = Some(turn);
@@ -1085,24 +1257,15 @@ impl SessionRun {
     }
 
     fn record_exchanges(&mut self, turn: &mut AgentTurn) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        let messages = turn.take_recorded();
         if self.batch.is_some() {
-            if let Some(active) = &mut self.active {
-                active.exchanges.extend(turn.take_recorded());
-                return;
-            }
-        }
-        for message in turn.take_recorded() {
-            if self.session.tool_results_in_history {
-                self.session.conversation.raw(
-                    message
-                        .get("role")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default(),
-                    message
-                        .get("content")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default(),
-                );
+            active.exchanges.extend(messages);
+        } else if self.session.tool_results_in_history {
+            for message in &messages {
+                mirror(&mut self.session.conversation, &active.agent, message);
             }
         }
     }
@@ -1123,9 +1286,7 @@ impl SessionRun {
             actor: actor.into(),
             text,
         })?;
-        if !self.session.turn_delay.is_zero() {
-            std::thread::sleep(self.session.turn_delay);
-        }
+        pause(self.session.turn_delay);
         Ok(())
     }
 
@@ -1135,8 +1296,10 @@ impl SessionRun {
         mut error: Option<Error>,
         supplied: Option<Value>,
     ) -> Result<StepOutcome> {
-        if let Some(closing) = self.closing.take() {
-            let mut outcome = closing.outcome;
+        // Kept, so that taking the run up again finishes the maintenance and
+        // nothing else.
+        if let Some(closing) = &self.closing {
+            let mut outcome = closing.outcome.clone();
             outcome.reason = reason;
             outcome.error = error;
             return self.finalize(outcome);
@@ -1150,6 +1313,9 @@ impl SessionRun {
                 error = Some(failure);
             }
         }
+        // One that was stopped from outside had no reason of its own to end, and
+        // the one it would have come to next is no answer.
+        let ended = reason == RunReason::Completed || self.scheduler.is_complete();
         let state = self.scheduler.state();
         let mut result = SessionResult {
             topic: self.session.topic.clone(),
@@ -1160,7 +1326,10 @@ impl SessionRun {
             fields: state.fields.clone(),
             rounds_run: state.rounds_run,
             phase_reached: state.phase_reached.clone(),
-            end_reason: state.end_reason.as_str().into(),
+            end_reason: match ended {
+                true => state.end_reason.as_str().into(),
+                false => String::new(),
+            },
         };
         let diagnostics = if let Some(value) = supplied {
             let diagnostics = outcome::validate(&value, &self.session.gameplan.harness.result);
@@ -1185,19 +1354,27 @@ impl SessionRun {
         {
             reason = RunReason::InvalidResult;
         }
-        if reason == RunReason::Completed && self.session.shared.memory_write {
-            let store = Arc::clone(&lock(&self.session.shared.memories).store);
-            let scope = lock(&self.session.shared.memories).session_scope.clone();
-            let mut block = format!(
-                "## Session Result\n- Consensus: {}",
-                crate::pyfmt::repr(&Value::Bool(result.consensus_reached))
-            );
+        let (store, scope) = {
+            let memories = lock(&self.session.shared.memories);
+            (Arc::clone(&memories.store), memories.session_scope.clone())
+        };
+        if reason == RunReason::Completed && self.session.shared.memory_write && store.keeps(&scope)
+        {
+            let mut block = String::new();
+            // Whoever was never asked to agree has not failed to.
+            let harness = &self.session.gameplan.harness;
+            if harness.loop_spec.consensus_keyword().is_some() {
+                let reached = crate::pyfmt::repr(&Value::Bool(result.consensus_reached));
+                block.push_str(&format!("\n- Consensus: {reached}"));
+            }
             if !result.final_summary.is_empty() {
                 block.push_str(&format!("\n- Summary: {}", result.final_summary));
             }
-            if let Err(failure) = store.append(&scope, &block) {
-                reason = RunReason::Failed;
-                error = Some(failure);
+            if !block.is_empty() {
+                if let Err(failure) = store.append(&scope, &format!("## Session Result{block}")) {
+                    reason = RunReason::Failed;
+                    error = Some(failure);
+                }
             }
         }
         let outcome = RunOutcome {
@@ -1350,9 +1527,7 @@ impl SessionRun {
     fn restore(&mut self, value: Value) -> Result<()> {
         let mut saved: RuntimeSnapshot = serde_json::from_value(value)
             .map_err(|error| Error::session(format!("Invalid run checkpoint: {error}")))?;
-        if saved.contract != self.contract {
-            return Err(Error::session("Run checkpoint contracts differ. Re-register the same providers, tools, gameplan, options, and binding_version."));
-        }
+        self.outdated = self.compare_setups(&mut saved)?;
         if saved.run_id.is_empty() {
             return Err(Error::session("Run checkpoint has no run identity."));
         }
@@ -1377,7 +1552,10 @@ impl SessionRun {
             if closing.next_scope > closing.scopes.len()
                 || saved.active.is_some()
                 || saved.batch.is_some()
-                || saved.terminal.is_some()
+                || saved
+                    .terminal
+                    .as_ref()
+                    .is_some_and(|outcome| outcome.reason == RunReason::Completed)
             {
                 return Err(Error::session(
                     "Run checkpoint has inconsistent memory maintenance progress.",

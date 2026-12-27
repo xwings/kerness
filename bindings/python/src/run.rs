@@ -1,13 +1,13 @@
 //! Owned runtime handles and contextual callbacks, translated at the boundary.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kerness::exec::DEFAULT_TIMEOUT;
 use kerness::session::{
-    ContextToolHandler, EventSink, PreflightAction, RunControl, RunEvent, RunInput, SessionRun,
-    ToolContext, ToolIdentity,
+    ContextToolHandler, EventSink, PreflightAction, RunControl, RunDelta, RunDeltaSink, RunEvent,
+    RunInput, SessionRun, ToolContext, ToolIdentity,
 };
 use kerness::tooling::Arguments;
 use pyo3::exceptions::{PyTypeError, PyValueError};
@@ -15,8 +15,10 @@ use pyo3::prelude::*;
 use serde_json::Value;
 
 use crate::channel::PyChannel;
-use crate::convert::{map_to_py, value_from_py, value_to_py};
-use crate::errors::{Catch, Raise};
+use crate::convert::{map_to_py, tool_text, value_from_py, value_to_py};
+use crate::errors::{to_py, Catch, Raise};
+use crate::interrupt::{through, Noticed};
+use crate::types::PyAgent;
 
 pub(crate) fn serialized<'py>(
     py: Python<'py>,
@@ -79,7 +81,7 @@ impl ContextToolHandler for PyContextHandler {
                 .handler
                 .bind(py)
                 .call1((map_to_py(py, arguments)?, context))?;
-            Ok(value.str()?.to_string_lossy().into_owned())
+            tool_text(&value)
         })
         .catch()
     }
@@ -98,6 +100,51 @@ impl EventSink for PyEventSink {
                 .map(drop)
         })
         .catch()
+    }
+}
+
+/// Hears the pieces of a reply for a Python callable, on whichever thread is
+/// reading them.
+///
+/// A preview has no way to stop a run, so what the callable raises waits here
+/// for `step` to raise once the reply is in. It is not called again before
+/// then: it would only fail the same way for every piece that is left.
+pub(crate) struct PyDeltaSink {
+    callable: Py<PyAny>,
+    parked: Mutex<Option<PyErr>>,
+}
+
+impl PyDeltaSink {
+    pub fn new(callable: Py<PyAny>) -> Arc<Self> {
+        Arc::new(PyDeltaSink {
+            callable,
+            parked: Mutex::new(None),
+        })
+    }
+
+    pub fn sink(self: &Arc<Self>) -> RunDeltaSink {
+        let listener = Arc::clone(self);
+        Arc::new(move |delta| listener.hear(delta))
+    }
+
+    fn hear(&self, delta: &RunDelta) {
+        Python::with_gil(|py| {
+            // Looked at and let go of before anything is called: the callable
+            // may give up the GIL, and another agent's thread come by here.
+            if self.parked.lock().expect("delta park poisoned").is_some() {
+                return;
+            }
+            let heard = serialized(py, serde_json::to_value(delta))
+                .and_then(|delta| self.callable.bind(py).call1((delta,)).map(drop));
+            if let Err(error) = heard.noticed() {
+                let mut parked = self.parked.lock().expect("delta park poisoned");
+                parked.get_or_insert(error);
+            }
+        });
+    }
+
+    fn parked(&self) -> Option<PyErr> {
+        self.parked.lock().expect("delta park poisoned").take()
     }
 }
 
@@ -163,8 +210,10 @@ impl PyToolContext {
                     .map_err(|error| PyValueError::new_err(error.to_string()))
             })
             .transpose()?;
-        py.allow_threads(|| self.inner.run_command(command, cwd.as_deref(), timeout))
-            .raise()
+        through(py, || {
+            self.inner.run_command(command, cwd.as_deref(), timeout)
+        })?
+        .raise()
     }
 }
 
@@ -190,6 +239,23 @@ impl PyRunControl {
 pub struct PySessionRun {
     pub(crate) inner: SessionRun,
     pub(crate) channel: Option<Arc<PyChannel>>,
+    pub(crate) deltas: Option<Arc<PyDeltaSink>>,
+}
+
+/// What came of a call into a session, unless Python has something to raise first:
+/// what interrupted it, and then what a channel or a listener raised meanwhile.
+pub(crate) fn unparked<T>(
+    result: PyResult<kerness::Result<T>>,
+    channel: Option<&Arc<PyChannel>>,
+    deltas: Option<&Arc<PyDeltaSink>>,
+) -> PyResult<T> {
+    let raised = channel.and_then(|channel| channel.parked());
+    let raised = raised.or(deltas.and_then(|deltas| deltas.parked()));
+    let result = result?;
+    match raised {
+        Some(raised) => Err(raised),
+        None => result.raise(),
+    }
 }
 
 #[pymethods]
@@ -206,11 +272,17 @@ impl PySessionRun {
                 .map_err(|error| PyValueError::new_err(error.to_string()))?,
             None => RunInput::Continue,
         };
-        let result = py.allow_threads(|| self.inner.step(input));
-        if let Some(raised) = self.channel.as_ref().and_then(|channel| channel.parked()) {
-            return Err(raised);
-        }
-        serialized(py, serde_json::to_value(result.raise()?))
+        let result = through(py, || self.inner.step(input));
+        let outcome = unparked(result, self.channel.as_ref(), self.deltas.as_ref())?;
+        serialized(py, serde_json::to_value(outcome))
+    }
+
+    /// Go on until the run is over, and return its outcome. A run that needs an
+    /// answer is for `step`, which takes one.
+    fn run<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let result = through(py, || self.inner.run());
+        let outcome = unparked(result, self.channel.as_ref(), self.deltas.as_ref())?;
+        serialized(py, serde_json::to_value(outcome))
     }
 
     fn control(&self) -> PyRunControl {
@@ -223,12 +295,51 @@ impl PySessionRun {
         self.inner.checkpoint().raise()
     }
 
+    /// Go on with a run that stopped short: one that was cancelled, that failed,
+    /// or that ran out of budget. A run that is still going is left alone.
+    fn reopen(&mut self) -> PyResult<()> {
+        self.inner.reopen().raise()
+    }
+
+    /// Say something more: to a complete run, which goes round again, or to
+    /// whoever is in the middle of a turn.
+    fn follow_up(&mut self, text: &str) -> PyResult<()> {
+        self.inner.follow_up(text).raise()
+    }
+
+    /// Give the run other limits. They count from its beginning.
+    fn set_budget(&mut self, budget: &Bound<'_, PyAny>) -> PyResult<()> {
+        let budget = serde_json::from_value(value_from_py(budget)?)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        self.inner.set_budget(budget).raise()
+    }
+
+    /// Who is in the run, with every default filled in.
+    #[getter]
+    fn agents(&self) -> Vec<PyAgent> {
+        let agents = self.inner.agents().iter();
+        agents
+            .map(|agent| PyAgent {
+                inner: agent.clone(),
+                provider: None,
+            })
+            .collect()
+    }
+
     fn drain_events<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         serialized(py, serde_json::to_value(self.inner.drain_events()))
     }
 
     fn outcome<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         serialized(py, serde_json::to_value(self.inner.outcome()))
+    }
+
+    /// Why the run failed, as the exception that `Session.run` would have
+    /// raised. `None` for one that did not fail, or is not over.
+    #[getter]
+    fn error(&self, py: Python<'_>) -> Option<Py<PyAny>> {
+        let error = self.inner.outcome()?.error.clone()?;
+        Some(to_py(error).into_value(py).into_any())
     }
 
     fn usage<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {

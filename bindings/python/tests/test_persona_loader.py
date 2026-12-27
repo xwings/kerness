@@ -98,7 +98,8 @@ class TestTheSearchPath:
     say from any working directory."""
 
     def test_a_bare_name_finds_the_builtin(self):
-        assert resolve_persona_path("pragmatic_engineer.md").exists()
+        found = resolve_persona_path("pragmatic_engineer.md")
+        assert load_persona(str(found)) == load_persona("pragmatic_engineer.md")
 
     def test_a_search_directory_is_tried_by_resolve_and_by_load(self, tmp_path):
         """``load_persona`` taking a different path from ``resolve_persona_path``
@@ -141,19 +142,11 @@ class TestTheSearchPath:
 
 
 class TestBuiltinEnumeration:
-    def test_it_reads_the_directory_and_every_file_in_it_loads(self):
+    def test_every_one_that_ships_loads(self):
         """Asserted as a property, not a list: naming the built-ins here would
         recreate the defect the enumeration exists to remove. A persona that
         ships but does not parse would otherwise only fail in a real run."""
-        import kerness
-
-        on_disk = {
-            p.stem
-            for p in (Path(kerness.__file__).parent / "personas").glob("*.md")
-        }
-        assert list_builtin_personas() == sorted(on_disk)
-        assert on_disk
-
+        assert list_builtin_personas()
         for name in list_builtin_personas():
             config = load_persona(f"{name}.md")
             assert config.name

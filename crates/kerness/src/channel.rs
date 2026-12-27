@@ -17,20 +17,24 @@ use crate::error::{Error, Result};
 use crate::logging;
 use crate::pyfmt::json_dumps;
 
-/// A destination for what a session says as it says it.
+/// A destination for what a session says as it says it. [`Channel::send`] is all
+/// that one has to have.
 pub trait Channel: Send + Sync {
     /// Deliver *message* attributed to *sender*.
     fn send(&self, sender: &str, message: &str) -> Result<()>;
 
-    /// Deliver a framework notice that no agent authored.
-    fn send_system(&self, message: &str) -> Result<()>;
+    /// Deliver a framework notice that no agent authored. It goes where the
+    /// messages go, unless a channel has another place for it.
+    fn send_system(&self, message: &str) -> Result<()> {
+        self.send("System", message)
+    }
 
-    /// This channel's type, named for a diagnostic.
-    ///
-    /// Required rather than defaulted: the only reader is
-    /// [`MultiChannel`]'s failure log, and a placeholder there would name
-    /// nothing the caller could go and fix.
-    fn type_name(&self) -> String;
+    /// This channel's type, for [`MultiChannel`] to say which one failed.
+    fn type_name(&self) -> String {
+        let path = std::any::type_name::<Self>();
+        let path = path.split('<').next().unwrap_or(path);
+        path.rsplit("::").next().unwrap_or(path).to_string()
+    }
 
     /// Files this channel writes, for the session workspace to confine.
     ///
@@ -121,10 +125,6 @@ impl Channel for ConsoleChannel {
     fn send_system(&self, message: &str) -> Result<()> {
         write_console_line(&format!("[System] {message}"))
     }
-
-    fn type_name(&self) -> String {
-        "ConsoleChannel".to_string()
-    }
 }
 
 /// Fans out to several channels at once.
@@ -165,10 +165,6 @@ impl Channel for MultiChannel {
     fn send_system(&self, message: &str) -> Result<()> {
         self.fan_out(|channel| channel.send_system(message));
         Ok(())
-    }
-
-    fn type_name(&self) -> String {
-        "MultiChannel".to_string()
     }
 
     /// Every path its members write, so wrapping a channel does not hide it
@@ -222,10 +218,6 @@ impl Channel for LogChannel {
         self.write_event("system", "system", message)
     }
 
-    fn type_name(&self) -> String {
-        "LogChannel".to_string()
-    }
-
     fn paths(&self) -> Vec<PathBuf> {
         vec![self.log_path.clone()]
     }
@@ -247,14 +239,6 @@ impl FileChannel {
 impl Channel for FileChannel {
     fn send(&self, sender: &str, message: &str) -> Result<()> {
         append_line(&self.filepath, &format!("[{sender}] {message}"))
-    }
-
-    fn send_system(&self, message: &str) -> Result<()> {
-        append_line(&self.filepath, &format!("[System] {message}"))
-    }
-
-    fn type_name(&self) -> String {
-        "FileChannel".to_string()
     }
 
     fn paths(&self) -> Vec<PathBuf> {
@@ -384,18 +368,6 @@ mod tests {
                 .push(format!("{sender}: {message}"));
             Ok(())
         }
-
-        fn send_system(&self, message: &str) -> Result<()> {
-            self.messages
-                .lock()
-                .expect("capture lock")
-                .push(format!("system: {message}"));
-            Ok(())
-        }
-
-        fn type_name(&self) -> String {
-            "CaptureChannel".to_string()
-        }
     }
 
     struct BrokenChannel;
@@ -403,14 +375,6 @@ mod tests {
     impl Channel for BrokenChannel {
         fn send(&self, _sender: &str, _message: &str) -> Result<()> {
             Err(Error::Io("network down".into()))
-        }
-
-        fn send_system(&self, _message: &str) -> Result<()> {
-            Err(Error::Io("network down".into()))
-        }
-
-        fn type_name(&self) -> String {
-            "BrokenChannel".to_string()
         }
     }
 
@@ -421,7 +385,23 @@ mod tests {
         multi.send("Alice", "msg").expect("fan-out never fails");
         multi.send_system("sys").expect("fan-out never fails");
 
-        assert_eq!(good.messages(), vec!["Alice: msg", "system: sys"]);
+        assert_eq!(good.messages(), vec!["Alice: msg", "System: sys"]);
+    }
+
+    /// Both doubles have [`Channel::send`] and nothing else.
+    #[test]
+    fn a_channel_that_can_send_can_do_the_rest_as_well() {
+        struct Wrapped<T>(T);
+        impl<T: Channel> Channel for Wrapped<T> {
+            fn send(&self, sender: &str, message: &str) -> Result<()> {
+                self.0.send(sender, message)
+            }
+        }
+        let channel: Arc<dyn Channel> = Arc::new(Wrapped(BrokenChannel));
+        assert_eq!(channel.type_name(), "Wrapped");
+        assert!(channel.send_system("sys").is_err());
+        let bundled: Arc<dyn Channel> = Arc::new(ConsoleChannel::default());
+        assert_eq!(bundled.type_name(), "ConsoleChannel");
     }
 
     /// A [`ConsoleWriter`] that keeps what it was given.

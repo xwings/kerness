@@ -42,6 +42,16 @@ class TestTheBundledChannels:
         assert seen == [("Alice", "msg")]
         assert "[Alice] msg" in capsys.readouterr().out
 
+    def test_send_is_all_that_a_channel_has_to_have(self):
+        seen = []
+
+        class Ticket(Channel):
+            def send(self, sender, message):
+                seen.append((sender, message))
+
+        MultiChannel(Ticket()).send_system("Resumed.")
+        assert seen == [("System", "Resumed.")]
+
 
 class TestConsoleChannel:
     def test_agents_notices_and_a_custom_prefix_all_reach_stdout(self, capsys):

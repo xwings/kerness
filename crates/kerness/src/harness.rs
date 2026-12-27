@@ -1,13 +1,18 @@
 //! The harness contract.
 //!
-//! A harness is the machine-readable definition of how a session runs: which
-//! roles must exist, how the loop advances and terminates, which tools agents
-//! may call, which skills they may load, and what shape the result takes.
+//! A harness is the machine-readable definition of how a session runs: who is
+//! in it and on which model, how the loop advances and terminates, which tools
+//! agents may call and what those may touch, which skills they may load, and
+//! what shape the result takes.
 //!
 //! The harness is declared in a gameplan's YAML frontmatter. Nothing about the
 //! flow is hardcoded in the runtime — this module parses the contract,
 //! validates it, and hands the runtime a [`HarnessSpec`] to configure itself
 //! from.
+//!
+//! Every key does something, and a key that is not one of them is refused. A
+//! misspelled limit would otherwise be a limit nobody applies, in a run that
+//! looks like any other.
 
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
@@ -16,13 +21,91 @@ use regex::Regex;
 use serde_json::{Map, Value};
 
 use crate::error::{Error, Result};
+use crate::mcp::{McpAddress, McpServer};
+use crate::provider::ReasoningEffort;
 use crate::pyfmt;
+use crate::utils::{closest, visible};
 
 /// Tool names the runtime owns.
 ///
 /// A gameplan cannot declare a tool with these names, because the runtime
 /// builds them per agent.
 pub const RESERVED_TOOL_NAMES: &[&str] = &["Skill"];
+
+/// Rounds a harness runs that declares neither phases nor `loop.max_rounds`.
+///
+/// One participant working on its own is the exception: with nobody to answer it
+/// a second round would only make it say everything again, so it gets one.
+pub const DEFAULT_MAX_ROUNDS: i64 = 3;
+
+/// [`PhaseSpec::parallel`] for `parallel: true`: everybody at once.
+pub const ALL_AT_ONCE: usize = usize::MAX;
+
+// What each mapping in the file may hold.
+const TOP_KEYS: &[&str] = &[
+    "name",
+    "description",
+    "topic",
+    "model",
+    "reasoning_effort",
+    "persona",
+    "language",
+    "team",
+    "access",
+    "agents",
+    "loop",
+    "tools",
+    "mcp",
+    "skills",
+    "context",
+    "result",
+    "metadata",
+];
+const MEMBER_KEYS: &[&str] = &[
+    "role",
+    "persona",
+    "model",
+    "reasoning_effort",
+    "language",
+    "system_prompt",
+    "skills",
+    "tools",
+    "memory",
+    "workspace",
+];
+const ACCESS_KEYS: &[&str] = &["read", "write", "commands", "hosts"];
+const AGENTS_KEYS: &[&str] = &["orchestrator", "participants"];
+const ORCHESTRATOR_KEYS: &[&str] = &["required", "instruction"];
+const PARTICIPANTS_KEYS: &[&str] = &["min", "max"];
+const LOOP_KEYS: &[&str] = &[
+    "max_turns",
+    "max_rounds",
+    "max_concurrent_agents",
+    "terminate_on",
+    "phases",
+    "advance_on",
+    "orchestrator_retries",
+    "verdict_rethink",
+];
+const PHASE_KEYS: &[&str] = &[
+    "name",
+    "instruction",
+    "rounds",
+    "rethink",
+    "agents",
+    "parallel",
+    "advance_on",
+];
+const MCP_KEYS: &[&str] = &[
+    "command",
+    "args",
+    "url",
+    "env",
+    "headers",
+    "tools",
+    "timeout_sec",
+];
+const RESULT_KEYS: &[&str] = &["type", "description"];
 
 static SLUG_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-z0-9]+(?:[-_][a-z0-9]+)*$").expect("static pattern"));
@@ -50,6 +133,73 @@ pub enum ResultType {
     Bool,
     List,
     Dict,
+}
+
+/// One agent the file declares, under `team:`.
+///
+/// The options are those of an [`Agent`](crate::agent::Agent), and an unset one
+/// falls back the same way: to the session's, which is the file's own top-level
+/// key where the caller set none.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MemberSpec {
+    pub name: String,
+    /// What the agent is here to do: prose, a built-in role's name, or a path
+    /// to a `.md` role file.
+    pub role: Option<String>,
+    pub persona: Option<String>,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<ReasoningEffort>,
+    pub language: Option<String>,
+    pub system_prompt: Option<String>,
+    pub skills: Option<Vec<String>>,
+    pub tools: Option<Vec<String>>,
+    pub memory: Option<String>,
+    pub workspace: Option<String>,
+}
+
+/// What the file asks to be allowed, beyond reading the workspace.
+///
+/// It asks; it does not grant. A harness is a file that came from somewhere,
+/// and the machine it runs on is the caller's, so nothing in here holds until
+/// the caller says so: see
+/// [`SessionConfig::trust_harness`](crate::session::SessionConfig::trust_harness).
+/// Paths belong to the workspace the session runs in.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AccessSpec {
+    /// Files and directories to read outside the workspace.
+    pub read: Vec<String>,
+    /// Files and directories to create and change.
+    pub write: Vec<String>,
+    /// Commands to run, as anchored globs over the whole line:
+    /// [`AccessPolicy::allowed_commands`](crate::access::AccessPolicy::allowed_commands).
+    pub commands: Vec<String>,
+    /// The only hosts a command may name. This one takes away rather than asks,
+    /// so it holds whether or not the rest is granted.
+    pub hosts: Vec<String>,
+}
+
+impl AccessSpec {
+    /// Whether it asks for anything a session does not come with.
+    pub fn asks(&self) -> bool {
+        !(self.read.is_empty() && self.write.is_empty() && self.commands.is_empty())
+    }
+
+    /// What it asks for, one line each, for whoever has to say yes.
+    ///
+    /// Control characters are spelled out, because the reader is deciding on
+    /// what they see and the file chose what that is.
+    pub fn lines(&self) -> Vec<String> {
+        [
+            ("read", &self.read),
+            ("write under", &self.write),
+            ("run", &self.commands),
+            ("name no other host than", &self.hosts),
+        ]
+        .into_iter()
+        .filter(|(_, wanted)| !wanted.is_empty())
+        .map(|(verb, wanted)| format!("{verb} {}", visible(&wanted.join(", "))))
+        .collect()
+    }
 }
 
 /// Whether the harness needs an orchestrator, and what it is called.
@@ -101,6 +251,18 @@ pub struct PhaseSpec {
     /// are explicitly told to re-examine their own earlier position and to say
     /// plainly whether it changed.
     pub rethink: bool,
+    /// Who works in the phase, in the order they speak. Empty means every
+    /// participant, in the order they were seated.
+    pub agents: Vec<String>,
+    /// How many of them work at the same time. `None` is one after another,
+    /// each reading what was said before it. Any number means that nobody in
+    /// the phase sees the others' answers before the round is over, which is
+    /// what an independent opinion takes; the runtime calls on them itself,
+    /// with or without an orchestrator. [`ALL_AT_ONCE`] is `true` in the file.
+    pub parallel: Option<usize>,
+    /// The keyword that ends this phase early. `None` takes
+    /// [`LoopSpec::advance_on`].
+    pub advance_on: Option<String>,
 }
 
 impl Default for PhaseSpec {
@@ -110,6 +272,9 @@ impl Default for PhaseSpec {
             instruction: String::new(),
             rounds: 1,
             rethink: false,
+            agents: Vec::new(),
+            parallel: None,
+            advance_on: None,
         }
     }
 }
@@ -118,13 +283,19 @@ impl Default for PhaseSpec {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoopSpec {
     pub max_turns: i64,
-    pub max_rounds: i64,
-    /// Maximum participant provider calls executed together in an explicit
-    /// batch. One preserves sequential execution.
+    /// Rounds a harness without phases runs, and a ceiling on every phase of
+    /// one that has them. `None` leaves each phase the rounds it asked for, and
+    /// a harness without any the default: see [`DEFAULT_MAX_ROUNDS`].
+    pub max_rounds: Option<i64>,
+    /// Maximum participant provider calls executed together in a batch the
+    /// orchestrator or the host puts together. One preserves sequential
+    /// execution. A phase says for itself how wide it runs:
+    /// [`PhaseSpec::parallel`].
     pub max_concurrent_agents: usize,
     pub terminate_on: Vec<String>,
     pub phases: Vec<PhaseSpec>,
-    /// Keyword the orchestrator uses to advance a phase early.
+    /// Keyword that ends a phase before its rounds are up. The orchestrator
+    /// writes it, or, where none is seated, the participant that closes a round.
     pub advance_on: String,
     /// How many times to re-ask an orchestrator whose reply named no
     /// participant and contained no terminator, before forcing the end.
@@ -141,7 +312,7 @@ impl Default for LoopSpec {
     fn default() -> Self {
         LoopSpec {
             max_turns: 50,
-            max_rounds: 3,
+            max_rounds: None,
             max_concurrent_agents: 1,
             terminate_on: vec!["END_SESSION".to_string()],
             phases: Vec::new(),
@@ -153,6 +324,13 @@ impl Default for LoopSpec {
 }
 
 impl LoopSpec {
+    /// Whether an orchestrator has anybody to call on. A phase that works at the
+    /// same time calls on everybody itself, so with nothing but those it is
+    /// asked once, to close.
+    pub fn is_routed(&self) -> bool {
+        self.phases.is_empty() || self.phases.iter().any(|phase| phase.parallel.is_none())
+    }
+
     /// The terminator that means agreement, if the harness has one.
     pub fn consensus_keyword(&self) -> Option<&str> {
         self.terminate_on
@@ -203,20 +381,68 @@ fn result_type(name: &str) -> Option<ResultType> {
 pub struct HarnessSpec {
     pub name: String,
     pub description: String,
+    /// What the session works on when the caller gives it nothing: a harness that
+    /// always does the same job can say here what that is.
+    pub topic: Option<String>,
+    /// The model of every agent that names none, where the caller set none
+    /// either: see [`provider::connect`](crate::provider::connect).
+    pub model: Option<String>,
+    /// Like [`HarnessSpec::model`], for how hard an agent thinks.
+    pub reasoning_effort: Option<ReasoningEffort>,
+    /// Like [`HarnessSpec::model`], for who an agent is.
+    pub persona: Option<String>,
+    /// Like [`HarnessSpec::model`], for what it answers in.
+    pub language: Option<String>,
+    /// Who works in the session when the caller seats nobody. Empty leaves it
+    /// to the caller, or to one agent where the harness is content with that.
+    pub team: Vec<MemberSpec>,
+    /// What the harness asks to be allowed.
+    pub access: AccessSpec,
     pub agents: AgentsSpec,
     pub loop_spec: LoopSpec,
     /// Tool names this harness permits. `None` means "every registered tool";
     /// a list narrows. See the narrow/widen rule in [`HarnessSpec::resolve_tools`].
     pub tools: Option<Vec<String>>,
+    /// Model Context Protocol servers whose tools the session is to have as
+    /// well. Starting somebody's program is asked for like any other access.
+    pub mcp: Vec<McpServer>,
     /// Skill names this harness adds. `None` means "session skills only".
     pub skills: Option<Vec<String>>,
     /// Context source names this harness permits. `None` means "every
     /// registered source"; a list narrows, as [`HarnessSpec::tools`] does.
     pub context: Option<Vec<String>>,
     pub result: Vec<ResultField>,
+    /// The author's own data. The runtime reads none of it, which is what sets
+    /// it apart from every other key: a host may.
+    pub metadata: Map<String, Value>,
 }
 
 impl HarnessSpec {
+    /// Everything the file asks for that a session does not come with, one line
+    /// each, for whoever has to say yes. Empty when there is nothing to decide.
+    ///
+    /// [`AccessSpec`] is most of it. The rest is what other keys ask for in
+    /// passing: a server to take tools from is a program to run, and a file that
+    /// names an agent's memory picks a place that is written to.
+    pub fn requests(&self) -> Vec<String> {
+        let mut lines: Vec<String> = self.mcp.iter().map(McpServer::request).collect();
+        for member in &self.team {
+            if let Some(memory) = &member.memory {
+                lines.push(format!(
+                    "keep the notes of {} in {}",
+                    visible(&member.name),
+                    visible(memory)
+                ));
+            }
+        }
+        // Being held to fewer hosts is worth saying next to a request and is
+        // none by itself.
+        if self.access.asks() || !lines.is_empty() {
+            lines.splice(0..0, self.access.lines());
+        }
+        lines
+    }
+
     /// The tool names available under this harness.
     ///
     /// **Tools narrow.** A gameplan can only restrict the set, never extend
@@ -321,6 +547,8 @@ pub fn parse_harness(data: &Value, source: &str) -> Result<HarnessSpec> {
         )));
     };
 
+    check_keys(data, TOP_KEYS, "", source)?;
+
     let name = text(data, "name");
     if !name.is_empty() && !SLUG_RE.is_match(&name) {
         return Err(Error::GameplanLoad(format!(
@@ -332,12 +560,29 @@ pub fn parse_harness(data: &Value, source: &str) -> Result<HarnessSpec> {
     Ok(HarnessSpec {
         name,
         description: text(data, "description"),
+        topic: parse_text(data.get("topic"), "topic", source)?,
+        model: parse_text(data.get("model"), "model", source)?,
+        reasoning_effort: parse_effort(data.get("reasoning_effort"), "reasoning_effort", source)?,
+        persona: parse_text(data.get("persona"), "persona", source)?,
+        language: parse_text(data.get("language"), "language", source)?,
+        team: parse_team(get(data, "team"), source)?,
+        access: parse_access(get(data, "access"), source)?,
         agents: parse_agents(get(data, "agents"), source)?,
         loop_spec: parse_loop(get(data, "loop"), source)?,
         tools: parse_name_list(get(data, "tools"), "tools", source)?,
+        mcp: parse_mcp(get(data, "mcp"), source)?,
         skills: parse_name_list(get(data, "skills"), "skills", source)?,
         context: parse_name_list(get(data, "context"), "context", source)?,
         result: parse_result(get(data, "result"), source)?,
+        metadata: match get(data, "metadata") {
+            None => Map::new(),
+            Some(Value::Object(metadata)) => metadata.clone(),
+            Some(_) => {
+                return Err(Error::GameplanLoad(format!(
+                    "'metadata' in {source} must be a mapping."
+                )))
+            }
+        },
     })
 }
 
@@ -365,10 +610,27 @@ pub fn validate_harness(
 
     if spec.agents.orchestrator.required && orchestrator.is_none_or(|name| name.is_empty()) {
         problems.push(format!(
-            "gameplan '{}' requires an orchestrator; \
-             add one with session.add_agent(...)",
+            "gameplan '{}' requires an orchestrator; add an agent whose role is \
+             'orchestrator', under 'team' in the file or with session.add_agent(...)",
             spec.name
         ));
+    }
+    // A phase waiting for somebody who is not there would never close.
+    for phase in &spec.loop_spec.phases {
+        let absent: Vec<&str> = phase
+            .agents
+            .iter()
+            .filter(|name| !participants.contains(name))
+            .map(String::as_str)
+            .collect();
+        if !absent.is_empty() {
+            problems.push(format!(
+                "phase '{}' calls on {}, and no participant has that name; seated: {}",
+                phase.name,
+                absent.join(", "),
+                participants.join(", ")
+            ));
+        }
     }
 
     let count = participants.len() as i64;
@@ -432,15 +694,265 @@ pub fn validate_harness(
     Ok(permitted)
 }
 
+/// For whoever writes the agents under 'agents', which is where most people would
+/// look for them. That key says who has to be there, and 'team' who is.
+const THE_AGENTS: &str = "The agents themselves are named under 'team'.";
+
+/// `{type: str, description: What broke, in one sentence}` is what people write,
+/// and to YAML it has a third key: `in one sentence`, with nothing under it.
+const CUT_BY_A_COMMA: &str = "If this is the rest of a text between { and }, the comma ended it: \
+put the text in quotes.";
+
+/// Refuse a key the contract does not have, and say which one was meant.
+fn check_keys(data: &Map<String, Value>, known: &[&str], place: &str, source: &str) -> Result<()> {
+    let Some(key) = data.keys().find(|key| !known.contains(&key.as_str())) else {
+        return Ok(());
+    };
+    let elsewhere = match place {
+        "agents" => THE_AGENTS,
+        _ => "Data of your own goes under the top-level 'metadata'.",
+    };
+    let place = if place.is_empty() {
+        String::new()
+    } else {
+        format!(" in '{place}'")
+    };
+    let mut guess = closest(key, known.iter().copied())
+        .map(|near| format!(" Did you mean '{near}'?"))
+        .unwrap_or_default();
+    if data[key].is_null() && key.contains(' ') {
+        guess = format!(" {CUT_BY_A_COMMA}");
+    }
+    Err(Error::GameplanLoad(format!(
+        "Unknown key '{key}'{place} in {source}.{guess} Known here: {}. {elsewhere}",
+        known.join(", ")
+    )))
+}
+
+/// Who the file seats. A name with text after it is that agent's job, and a
+/// plain list of names is a team whose jobs are all in the body.
+fn parse_team(raw: Option<&Value>, source: &str) -> Result<Vec<MemberSpec>> {
+    let mut listed = Map::new();
+    let raw = match raw {
+        None => return Ok(Vec::new()),
+        Some(Value::Object(raw)) => raw,
+        Some(Value::Array(names)) if names.iter().all(Value::is_string) => {
+            for name in names.iter().filter_map(Value::as_str) {
+                if listed.insert(name.to_string(), Value::Null).is_some() {
+                    return Err(Error::GameplanLoad(format!(
+                        "'team' in {source} names {name} twice."
+                    )));
+                }
+            }
+            &listed
+        }
+        Some(_) => {
+            return Err(Error::GameplanLoad(format!(
+                "'team' in {source} must be a list of names, or a mapping of agent names to \
+                 what each of them does."
+            )))
+        }
+    };
+
+    let mut team = Vec::with_capacity(raw.len());
+    let mut after_a_text = false;
+    for (name, entry) in raw {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(Error::GameplanLoad(format!(
+                "An agent in 'team' in {source} has no name."
+            )));
+        }
+        // It would be seated, and say something every round.
+        if after_a_text && entry.is_null() && name.contains(' ') {
+            return Err(Error::GameplanLoad(format!(
+                "'team' in {source} has an agent '{name}', and nothing for it to do. \
+                 {CUT_BY_A_COMMA}"
+            )));
+        }
+        after_a_text = entry.is_string();
+        let key = format!("team.{name}");
+        let member = match entry {
+            Value::Null => MemberSpec::default(),
+            Value::String(_) => MemberSpec {
+                role: parse_text(Some(entry), &key, source)?,
+                ..MemberSpec::default()
+            },
+            Value::Object(entry) => parse_member(entry, &key, source)?,
+            _ => {
+                return Err(Error::GameplanLoad(format!(
+                    "'{key}' in {source} must say what the agent does, or be a mapping of its \
+                     options."
+                )))
+            }
+        };
+        team.push(MemberSpec {
+            name: name.to_string(),
+            ..member
+        });
+    }
+    Ok(team)
+}
+
+fn parse_member(entry: &Map<String, Value>, key: &str, source: &str) -> Result<MemberSpec> {
+    check_keys(entry, MEMBER_KEYS, key, source)?;
+    let text = |option: &str| parse_text(entry.get(option), &format!("{key}.{option}"), source);
+    let names =
+        |option: &str| parse_name_list(get(entry, option), &format!("{key}.{option}"), source);
+    Ok(MemberSpec {
+        name: String::new(),
+        role: text("role")?,
+        persona: text("persona")?,
+        model: text("model")?,
+        reasoning_effort: parse_effort(
+            entry.get("reasoning_effort"),
+            &format!("{key}.reasoning_effort"),
+            source,
+        )?,
+        language: text("language")?,
+        system_prompt: text("system_prompt")?,
+        skills: names("skills")?,
+        tools: names("tools")?,
+        memory: text("memory")?,
+        workspace: text("workspace")?,
+    })
+}
+
+fn parse_access(raw: Option<&Value>, source: &str) -> Result<AccessSpec> {
+    let Some(raw) = raw else {
+        return Ok(AccessSpec::default());
+    };
+    let Value::Object(raw) = raw else {
+        return Err(Error::GameplanLoad(format!(
+            "'access' in {source} must be a mapping with any of {}.",
+            ACCESS_KEYS.join(", ")
+        )));
+    };
+    check_keys(raw, ACCESS_KEYS, "access", source)?;
+    let list = |key: &str| {
+        parse_name_list(get(raw, key), &format!("access.{key}"), source)
+            .map(Option::unwrap_or_default)
+    };
+    Ok(AccessSpec {
+        read: list("read")?,
+        write: list("write")?,
+        commands: list("commands")?,
+        hosts: list("hosts")?,
+    })
+}
+
+/// The servers a harness takes tools from, by name. A text is all there is to
+/// say about most: what starts it, or where it is.
+fn parse_mcp(raw: Option<&Value>, source: &str) -> Result<Vec<McpServer>> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    let Value::Object(raw) = raw else {
+        return Err(Error::GameplanLoad(format!(
+            "'mcp' in {source} must be a mapping of server names to a command line, a URL, or \
+             any of {}.",
+            MCP_KEYS.join(", ")
+        )));
+    };
+    let mut servers = Vec::with_capacity(raw.len());
+    for (name, entry) in raw {
+        let key = format!("mcp.{name}");
+        let server = match entry {
+            Value::String(address) => McpServer::new(name, address),
+            Value::Object(entry) => parse_mcp_server(name, entry, &key, source)?,
+            _ => {
+                return Err(Error::GameplanLoad(format!(
+                    "'{key}' in {source} must be a command line, a URL, or a mapping of {}.",
+                    MCP_KEYS.join(", ")
+                )))
+            }
+        };
+        servers.push(
+            server.map_err(|error| Error::GameplanLoad(format!("'{key}' in {source}: {error}")))?,
+        );
+    }
+    Ok(servers)
+}
+
+/// The outer error is about the file, the inner one about the server.
+fn parse_mcp_server(
+    name: &str,
+    entry: &Map<String, Value>,
+    key: &str,
+    source: &str,
+) -> Result<Result<McpServer>> {
+    check_keys(entry, MCP_KEYS, key, source)?;
+    let text = |option: &str| parse_text(entry.get(option), &format!("{key}.{option}"), source);
+    let pairs = |option: &str| parse_pairs(get(entry, option), &format!("{key}.{option}"), source);
+    let args = parse_name_list(get(entry, "args"), &format!("{key}.args"), source)?;
+    let server = match (text("command")?, text("url")?) {
+        (Some(line), None) => match args {
+            None => McpServer::new(name, &line),
+            // The way other programs write it down: the command is one word then.
+            Some(args) => {
+                let words = std::iter::once(line).chain(args).collect();
+                Ok(McpServer::at(name, McpAddress::Command(words)))
+            }
+        },
+        (None, Some(url)) if args.is_none() => Ok(McpServer::at(name, McpAddress::Url(url))),
+        _ => {
+            return Err(Error::GameplanLoad(format!(
+                "'{key}' in {source} needs either a 'command', with or without 'args', or a \
+                 'url'."
+            )))
+        }
+    };
+    let server = McpServer {
+        env: pairs("env")?,
+        headers: pairs("headers")?,
+        tools: parse_name_list(get(entry, "tools"), &format!("{key}.tools"), source)?,
+        timeout_sec: match get(entry, "timeout_sec") {
+            None => None,
+            seconds => {
+                let key = format!("{key}.timeout_sec");
+                u64::try_from(parse_int_at_least(seconds, 1, 1, &key, source)?).ok()
+            }
+        },
+        ..match server {
+            Ok(server) => server,
+            Err(error) => return Ok(Err(error)),
+        }
+    };
+    Ok(server.check().map(|()| server))
+}
+
+/// A mapping of names to texts. A number or a flag is the text it is written as.
+fn parse_pairs(raw: Option<&Value>, key: &str, source: &str) -> Result<Vec<(String, String)>> {
+    let wrong = || {
+        Error::GameplanLoad(format!(
+            "'{key}' in {source} must be a mapping of names to texts."
+        ))
+    };
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    let pairs = raw.as_object().ok_or_else(wrong)?.iter();
+    pairs
+        .map(|(name, value)| match value {
+            Value::String(text) => Ok((name.clone(), text.clone())),
+            Value::Number(_) | Value::Bool(_) => Ok((name.clone(), value.to_string())),
+            _ => Err(wrong()),
+        })
+        .collect()
+}
+
 fn parse_agents(raw: Option<&Value>, source: &str) -> Result<AgentsSpec> {
     let Some(raw) = raw else {
         return Ok(AgentsSpec::default());
     };
     let Value::Object(raw) = raw else {
         return Err(Error::GameplanLoad(format!(
-            "'agents' in {source} must be a mapping."
+            "'agents' in {source} says who has to be there, and must be a mapping with any of {}. \
+             {THE_AGENTS}",
+            AGENTS_KEYS.join(", ")
         )));
     };
+    check_keys(raw, AGENTS_KEYS, "agents", source)?;
 
     let orchestrator = match get(raw, "orchestrator") {
         None => OrchestratorSpec::default(),
@@ -448,15 +960,23 @@ fn parse_agents(raw: Option<&Value>, source: &str) -> Result<AgentsSpec> {
             required: *required,
             instruction: String::new(),
         },
-        Some(Value::Object(orchestrator)) => OrchestratorSpec {
-            required: parse_bool(
-                orchestrator.get("required"),
-                false,
-                "agents.orchestrator.required",
+        Some(Value::Object(orchestrator)) => {
+            check_keys(
+                orchestrator,
+                ORCHESTRATOR_KEYS,
+                "agents.orchestrator",
                 source,
-            )?,
-            instruction: text(orchestrator, "instruction"),
-        },
+            )?;
+            OrchestratorSpec {
+                required: parse_bool(
+                    orchestrator.get("required"),
+                    false,
+                    "agents.orchestrator.required",
+                    source,
+                )?,
+                instruction: text(orchestrator, "instruction"),
+            }
+        }
         Some(_) => {
             return Err(Error::GameplanLoad(format!(
                 "'agents.orchestrator' in {source} must be a bool or a mapping."
@@ -467,6 +987,12 @@ fn parse_agents(raw: Option<&Value>, source: &str) -> Result<AgentsSpec> {
     let participants = match get(raw, "participants") {
         None => ParticipantSpec::default(),
         Some(Value::Object(participants)) => {
+            check_keys(
+                participants,
+                PARTICIPANTS_KEYS,
+                "agents.participants",
+                source,
+            )?;
             let minimum = parse_int_at_least(
                 participants.get("min"),
                 1,
@@ -517,6 +1043,7 @@ fn parse_loop(raw: Option<&Value>, source: &str) -> Result<LoopSpec> {
             "'loop' in {source} must be a mapping."
         )));
     };
+    check_keys(raw, LOOP_KEYS, "loop", source)?;
 
     let terminate: Vec<String> = match raw.get("terminate_on") {
         None => LoopSpec::default().terminate_on,
@@ -525,7 +1052,7 @@ fn parse_loop(raw: Option<&Value>, source: &str) -> Result<LoopSpec> {
             // has no way to stop, which is worth saying at load rather than at
             // turn `max_turns`.
             let keywords: Vec<&Value> = match value {
-                Value::String(_) => vec![value],
+                Value::String(_) | Value::Bool(_) => vec![value],
                 Value::Array(items) if !items.is_empty() => items.iter().collect(),
                 _ => {
                     return Err(Error::GameplanLoad(format!(
@@ -534,11 +1061,7 @@ fn parse_loop(raw: Option<&Value>, source: &str) -> Result<LoopSpec> {
                     )))
                 }
             };
-            keywords
-                .into_iter()
-                .map(|keyword| pyfmt::str(keyword).trim().to_string())
-                .filter(|keyword| !keyword.is_empty())
-                .collect()
+            words(&keywords, "loop.terminate_on", source)?
         }
     };
     if terminate.is_empty() {
@@ -554,7 +1077,16 @@ fn parse_loop(raw: Option<&Value>, source: &str) -> Result<LoopSpec> {
 
     Ok(LoopSpec {
         max_turns: parse_int_at_least(raw.get("max_turns"), 50, 1, "loop.max_turns", source)?,
-        max_rounds: parse_int_at_least(raw.get("max_rounds"), 3, 1, "loop.max_rounds", source)?,
+        max_rounds: match get(raw, "max_rounds") {
+            None => None,
+            declared => Some(parse_int_at_least(
+                declared,
+                1,
+                1,
+                "loop.max_rounds",
+                source,
+            )?),
+        },
         max_concurrent_agents: usize::try_from(parse_int_at_least(
             raw.get("max_concurrent_agents"),
             1,
@@ -569,13 +1101,11 @@ fn parse_loop(raw: Option<&Value>, source: &str) -> Result<LoopSpec> {
         })?,
         terminate_on: terminate,
         phases: parse_phases(get(raw, "phases"), source)?,
-        advance_on: raw
-            .get("advance_on")
-            .filter(|value| pyfmt::truthy(value))
-            .map_or_else(
-                || "NEXT_PHASE".to_string(),
-                |value| pyfmt::str(value).trim().to_string(),
-            ),
+        advance_on: get(raw, "advance_on")
+            .map(|keyword| word(keyword, "loop.advance_on", source))
+            .transpose()?
+            .filter(|keyword| !keyword.is_empty())
+            .unwrap_or_else(|| "NEXT_PHASE".to_string()),
         orchestrator_retries: parse_int_at_least(
             raw.get("orchestrator_retries"),
             2,
@@ -609,7 +1139,10 @@ fn parse_phases(raw: Option<&Value>, source: &str) -> Result<Vec<PhaseSpec>> {
                 "Each entry in 'loop.phases' in {source} must be a mapping."
             )));
         };
-        let name = text(entry, "name");
+        let name = match get(entry, "name") {
+            None => String::new(),
+            Some(name) => word(name, "loop.phases.name", source)?,
+        };
         if name.is_empty() {
             return Err(Error::GameplanLoad(format!(
                 "A phase in {source} is missing 'name'."
@@ -625,6 +1158,7 @@ fn parse_phases(raw: Option<&Value>, source: &str) -> Result<Vec<PhaseSpec>> {
                 "Duplicate phase name '{name}' in {source}."
             )));
         }
+        check_keys(entry, PHASE_KEYS, &format!("loop.phases[{name}]"), source)?;
         phases.push(PhaseSpec {
             instruction: text(entry, "instruction"),
             rounds: parse_int_at_least(
@@ -640,10 +1174,86 @@ fn parse_phases(raw: Option<&Value>, source: &str) -> Result<Vec<PhaseSpec>> {
                 &format!("loop.phases[{name}].rethink"),
                 source,
             )?,
+            agents: parse_phase_agents(get(entry, "agents"), &name, source)?,
+            parallel: parse_parallel(get(entry, "parallel"), &name, source)?,
+            advance_on: get(entry, "advance_on")
+                .map(|keyword| word(keyword, &format!("loop.phases[{name}].advance_on"), source))
+                .transpose()?
+                .filter(|keyword| !keyword.is_empty()),
             name,
         });
     }
     Ok(phases)
+}
+
+/// Who a phase calls on, with one name allowed to stand without a list.
+fn parse_phase_agents(raw: Option<&Value>, phase: &str, source: &str) -> Result<Vec<String>> {
+    let key = format!("loop.phases[{phase}].agents");
+    let names = parse_name_list(raw, &key, source)?.unwrap_or_default();
+    if raw.is_some() && names.is_empty() {
+        return Err(Error::GameplanLoad(format!(
+            "'{key}' in {source} names nobody. Leave it out for everyone."
+        )));
+    }
+    if let Some(repeated) = names
+        .iter()
+        .enumerate()
+        .find(|(index, name)| names[..*index].contains(name))
+    {
+        return Err(Error::GameplanLoad(format!(
+            "'{key}' in {source} names '{}' twice; a round is one turn each. \
+             Raise 'rounds' to hear from them again.",
+            repeated.1
+        )));
+    }
+    Ok(names)
+}
+
+/// `true`, `false`, or how many may work at the same time.
+fn parse_parallel(raw: Option<&Value>, phase: &str, source: &str) -> Result<Option<usize>> {
+    match raw {
+        None | Some(Value::Bool(false)) => Ok(None),
+        Some(Value::Bool(true)) => Ok(Some(ALL_AT_ONCE)),
+        Some(value) => coerce_int(value)
+            .and_then(|width| usize::try_from(width).ok())
+            .filter(|width| *width > 0)
+            .map(Some)
+            .ok_or_else(|| {
+                Error::GameplanLoad(format!(
+                    "'loop.phases[{phase}].parallel' in {source} must be true, false, or how \
+                     many agents may work at once, got {}.",
+                    pyfmt::repr(value)
+                ))
+            }),
+    }
+}
+
+/// One word the author chose: a name, or what an agent says to end a phase.
+///
+/// By the time it gets here YAML has read it, and a `YES` or an `off` that is not
+/// in quotes has become a truth value. Its spelling is gone, so there is nothing
+/// to be made of it but a word that nobody would ever say.
+fn word(raw: &Value, key: &str, source: &str) -> Result<String> {
+    match raw {
+        Value::String(text) => Ok(text.trim().to_string()),
+        Value::Number(number) => Ok(number.to_string()),
+        Value::Bool(_) => Err(Error::GameplanLoad(format!(
+            "'{key}' in {source} has a word that YAML takes for true or false, as it does with \
+             yes, no, on and off. Put it in quotes."
+        ))),
+        _ => Err(Error::GameplanLoad(format!(
+            "'{key}' in {source} takes words, got {}.",
+            pyfmt::repr(raw)
+        ))),
+    }
+}
+
+/// Several of them, without the empty ones.
+fn words(raw: &[&Value], key: &str, source: &str) -> Result<Vec<String>> {
+    let read = raw.iter().map(|item| word(item, key, source));
+    let mut words = read.collect::<Result<Vec<String>>>()?;
+    words.retain(|word| !word.is_empty());
+    Ok(words)
 }
 
 /// Parse a tri-state name list: absent → `None`, `[]` → empty, list → those.
@@ -655,17 +1265,18 @@ fn parse_name_list(raw: Option<&Value>, key: &str, source: &str) -> Result<Optio
         Value::String(_) => vec![raw],
         Value::Array(items) => items.iter().collect(),
         _ => {
+            let of = if key.starts_with("access.") {
+                ""
+            } else {
+                " of names"
+            };
             return Err(Error::GameplanLoad(format!(
-                "'{key}' in {source} must be a list of names."
-            )))
+                "'{key}' in {source} must be a list{of}."
+            )));
         }
     };
-    let names: Vec<String> = items
-        .into_iter()
-        .map(|name| pyfmt::str(name).trim().to_string())
-        .filter(|name| !name.is_empty())
-        .collect();
-    if key == "tools" {
+    let names = words(&items, key, source)?;
+    if key == "tools" || key.ends_with(".tools") {
         let clashes: BTreeSet<&str> = names
             .iter()
             .map(String::as_str)
@@ -700,6 +1311,7 @@ fn parse_result(raw: Option<&Value>, source: &str) -> Result<Vec<ResultField>> {
         let (type_name, description) = match value {
             Value::String(spelling) => (spelling.trim().to_string(), String::new()),
             Value::Object(entry) => {
+                check_keys(entry, RESULT_KEYS, &format!("result.{field_name}"), source)?;
                 let type_name = entry
                     .get("type")
                     .filter(|value| pyfmt::truthy(value))
@@ -759,6 +1371,27 @@ fn parse_int_at_least(
         )));
     }
     Ok(parsed)
+}
+
+/// Text that says something, or nothing at all.
+fn parse_text(raw: Option<&Value>, key: &str, source: &str) -> Result<Option<String>> {
+    match raw {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) if !text.trim().is_empty() => Ok(Some(text.trim().to_string())),
+        Some(value) => Err(Error::GameplanLoad(format!(
+            "'{key}' in {source} must be text, got {}.",
+            pyfmt::repr(value)
+        ))),
+    }
+}
+
+fn parse_effort(raw: Option<&Value>, key: &str, source: &str) -> Result<Option<ReasoningEffort>> {
+    parse_text(raw, key, source)?
+        .map(|level| {
+            ReasoningEffort::parse(&level)
+                .map_err(|error| Error::GameplanLoad(format!("'{key}' in {source}: {error}")))
+        })
+        .transpose()
 }
 
 /// Require an actual YAML boolean instead of truth-testing arbitrary data.
@@ -914,7 +1547,12 @@ mod tests {
     fn loop_defaults_include_the_judges_rethink() {
         let loop_spec = ok(json!({})).loop_spec;
         assert_eq!(loop_spec.terminate_on, names(&["END_SESSION"]));
-        assert_eq!(loop_spec.max_rounds, 3);
+        // Not the number it would run, which depends on what else is declared.
+        assert_eq!(loop_spec.max_rounds, None);
+        assert_eq!(
+            ok(json!({"loop": {"max_rounds": 7}})).loop_spec.max_rounds,
+            Some(7)
+        );
         assert_eq!(loop_spec.max_concurrent_agents, 1);
         assert_eq!(
             ok(json!({"loop": {"max_concurrent_agents": 3}}))
@@ -989,10 +1627,39 @@ mod tests {
                 instruction: "Alone.".into(),
                 rounds: 2,
                 rethink: false,
+                agents: Vec::new(),
+                parallel: None,
+                advance_on: None,
             }
         );
         assert!(spec.loop_spec.phases[1].rethink);
         assert_eq!(spec.loop_spec.phases[1].rounds, 1);
+    }
+
+    #[test]
+    fn a_phase_says_who_works_in_it_and_how() {
+        let phase = |entry: Value| {
+            let mut entry = entry;
+            entry["name"] = json!("build");
+            ok(json!({"loop": {"phases": [entry]}}))
+                .loop_spec
+                .phases
+                .remove(0)
+        };
+        let build = phase(json!({"agents": ["Maker", "Checker"], "advance_on": "APPROVED"}));
+        assert_eq!(build.agents, names(&["Maker", "Checker"]));
+        assert_eq!(build.advance_on.as_deref(), Some("APPROVED"));
+        assert_eq!(phase(json!({"agents": "Maker"})).agents, names(&["Maker"]));
+
+        for (written, expected) in [
+            (json!(true), Some(ALL_AT_ONCE)),
+            (json!(3), Some(3)),
+            (json!(1), Some(1)),
+            (json!(false), None),
+            (json!(null), None),
+        ] {
+            assert_eq!(phase(json!({"parallel": written})).parallel, expected);
+        }
     }
 
     #[test]
@@ -1005,6 +1672,23 @@ mod tests {
             (
                 json!([{"name": "think", "rethink": "false"}]),
                 "must be a boolean",
+            ),
+            (json!([{"name": "a", "agents": []}]), "names nobody"),
+            (
+                json!([{"name": "a", "agents": ["X", "X"]}]),
+                "names 'X' twice",
+            ),
+            (
+                json!([{"name": "a", "agents": 3}]),
+                "must be a list of names",
+            ),
+            (
+                json!([{"name": "a", "parallel": 0}]),
+                "must be true, false, or",
+            ),
+            (
+                json!([{"name": "a", "parallel": "yes"}]),
+                "must be true, false, or",
             ),
         ] {
             let reported = message(json!({"loop": {"phases": phases}}));
@@ -1171,6 +1855,241 @@ mod tests {
         let error = validate_harness(&spec, &names(&["A", "B", "C"]), None, &[], &[])
             .expect_err("too many");
         assert!(error.to_string().contains("at most 2"), "{error}");
+    }
+
+    #[test]
+    fn a_key_the_contract_does_not_have_is_refused_wherever_it_is_written() {
+        for (data, place, meant) in [
+            (json!({"tool": ["cmd"]}), "'tool' in test.md", "tools"),
+            (
+                json!({"agents": {"participant": {}}}),
+                "in 'agents'",
+                "participants",
+            ),
+            (
+                json!({"agents": {"orchestrator": {"require": true}}}),
+                "in 'agents.orchestrator'",
+                "required",
+            ),
+            (
+                json!({"agents": {"participants": {"minn": 2}}}),
+                "in 'agents.participants'",
+                "min",
+            ),
+            (json!({"loop": {"max_round": 2}}), "in 'loop'", "max_rounds"),
+            (
+                json!({"loop": {"phases": [{"name": "a", "instructions": "x"}]}}),
+                "in 'loop.phases[a]'",
+                "instruction",
+            ),
+            (
+                json!({"result": {"ok": {"type": "bool", "descripton": "x"}}}),
+                "in 'result.ok'",
+                "description",
+            ),
+            (
+                json!({"team": {"Ann": {"rol": "x"}}}),
+                "in 'team.Ann'",
+                "role",
+            ),
+            (json!({"access": {"writes": ["."]}}), "in 'access'", "write"),
+        ] {
+            let reported = message(data);
+            assert!(reported.contains("Unknown key"), "{reported}");
+            assert!(reported.contains(place), "{reported}");
+            assert!(
+                reported.contains(&format!("Did you mean '{meant}'?")),
+                "{reported}"
+            );
+        }
+        // The comma of `{type: str, description: What broke, in one sentence}`.
+        let reported = message(json!({"result": {
+            "cause": {"type": "str", "description": "What broke", "in one sentence": null},
+        }}));
+        assert!(
+            reported.contains("'in one sentence' in 'result.cause' in test.md. If this is the"),
+            "{reported}"
+        );
+        assert!(reported.contains("put the text in quotes"), "{reported}");
+        let reported = message(json!({"team": {"Ann": "Write it", "and check it": null}}));
+        assert!(
+            reported.contains("an agent 'and check it', and nothing for it to do"),
+            "{reported}"
+        );
+        assert!(reported.contains("put the text in quotes"), "{reported}");
+        // A name may have a space in it, and an agent nothing but a name.
+        let team = ok(json!({"team": {"Ann Lee": null, "Bo Dahl": null}})).team;
+        assert_eq!(team.len(), 2);
+        // Nothing near it, so nothing is guessed, and there is a place for it.
+        let reported = message(json!({"version": 3}));
+        assert!(!reported.contains("Did you mean"), "{reported}");
+        assert!(reported.contains("'metadata'"), "{reported}");
+        assert_eq!(
+            ok(json!({"metadata": {"version": 3, "tool": []}})).metadata["version"],
+            json!(3)
+        );
+        assert!(message(json!({"metadata": [1]})).contains("must be a mapping"));
+    }
+
+    #[test]
+    fn a_word_that_yaml_took_for_a_truth_value_is_asked_for_in_quotes() {
+        // What `advance_on: YES` has become by the time the harness is read. Left
+        // alone it would wait for an agent to say "True".
+        for (data, key) in [
+            (json!({"loop": {"advance_on": true}}), "'loop.advance_on'"),
+            (json!({"loop": {"advance_on": false}}), "'loop.advance_on'"),
+            (
+                json!({"loop": {"terminate_on": true}}),
+                "'loop.terminate_on'",
+            ),
+            (
+                json!({"loop": {"terminate_on": ["DONE", false]}}),
+                "'loop.terminate_on'",
+            ),
+            (
+                json!({"loop": {"phases": [{"name": "vote", "advance_on": true}]}}),
+                "'loop.phases[vote].advance_on'",
+            ),
+            (
+                json!({"loop": {"phases": [{"name": false}]}}),
+                "'loop.phases.name'",
+            ),
+            (json!({"tools": [false]}), "'tools'"),
+            (json!({"skills": ["summarize", true]}), "'skills'"),
+        ] {
+            let reported = message(data);
+            assert!(reported.contains(key), "{reported}");
+            assert!(reported.contains("Put it in quotes"), "{reported}");
+        }
+        let reported = message(json!({"tools": [{"name": "cmd"}]}));
+        assert!(
+            reported.contains("'tools' in test.md takes words"),
+            "{reported}"
+        );
+        assert_eq!(
+            ok(json!({"loop": {"advance_on": ""}})).loop_spec.advance_on,
+            "NEXT_PHASE"
+        );
+        assert_eq!(
+            ok(json!({"loop": {"advance_on": 42}})).loop_spec.advance_on,
+            "42"
+        );
+    }
+
+    #[test]
+    fn whoever_names_the_agents_under_agents_is_sent_to_the_team() {
+        for agents in [
+            json!(["solo"]),
+            json!([{"name": "solo"}]),
+            json!({"solo": {}}),
+        ] {
+            let reported = message(json!({"agents": agents}));
+            assert!(reported.contains("named under 'team'"), "{reported}");
+            assert!(
+                reported.contains("orchestrator, participants"),
+                "{reported}"
+            );
+            assert!(!reported.contains("'metadata'"), "{reported}");
+        }
+    }
+
+    #[test]
+    fn a_team_member_is_a_job_or_a_mapping_of_options() {
+        let team = ok(json!({"team": {
+            "Ann": "Look for what breaks.",
+            "Ben": {
+                "role": "orchestrator", "persona": "Dry.", "model": "openai/gpt-5",
+                "reasoning_effort": "low", "language": "Dutch", "system_prompt": "Go.",
+                "skills": [], "tools": ["cmd"], "memory": "ben.md", "workspace": "web",
+            },
+            "Cid": null,
+        }}))
+        .team;
+        assert_eq!(
+            team,
+            [
+                MemberSpec {
+                    name: "Ann".into(),
+                    role: Some("Look for what breaks.".into()),
+                    ..MemberSpec::default()
+                },
+                MemberSpec {
+                    name: "Ben".into(),
+                    role: Some("orchestrator".into()),
+                    persona: Some("Dry.".into()),
+                    model: Some("openai/gpt-5".into()),
+                    reasoning_effort: Some(ReasoningEffort::Low),
+                    language: Some("Dutch".into()),
+                    system_prompt: Some("Go.".into()),
+                    skills: Some(vec![]),
+                    tools: Some(names(&["cmd"])),
+                    memory: Some("ben.md".into()),
+                    workspace: Some("web".into()),
+                },
+                MemberSpec {
+                    name: "Cid".into(),
+                    ..MemberSpec::default()
+                },
+            ]
+        );
+
+        let listed = ok(json!({"team": ["Zoe", "Ann"]})).team;
+        let named: Vec<&str> = listed.iter().map(|member| member.name.as_str()).collect();
+        assert_eq!(named, ["Zoe", "Ann"], "in the order they are to speak");
+        assert_eq!(listed[1].role, None);
+
+        for (team, expected) in [
+            (json!("Ann"), "must be a list of names, or a mapping"),
+            (
+                json!([{"Ann": "x"}]),
+                "must be a list of names, or a mapping",
+            ),
+            (json!(["Ann", "Ann"]), "names Ann twice"),
+            (json!(["Ann", ""]), "has no name"),
+            (json!({"Ann": 3}), "must say what the agent does"),
+            (json!({"Ann": ""}), "'team.Ann' in test.md must be text"),
+            (json!({" ": "x"}), "has no name"),
+            (json!({"Ann": {"model": 4}}), "'team.Ann.model'"),
+            (
+                json!({"Ann": {"tools": ["Skill"]}}),
+                "reserved tool(s) Skill",
+            ),
+            (
+                json!({"Ann": {"reasoning_effort": "hard"}}),
+                "Unknown reasoning effort 'hard'",
+            ),
+        ] {
+            let reported = message(json!({"team": team}));
+            assert!(reported.contains(expected), "{reported}");
+        }
+    }
+
+    #[test]
+    fn a_request_for_access_is_read_and_shown_with_nothing_hidden() {
+        let access = ok(json!({"access": {
+            "read": "../shared", "write": ["src", "docs"],
+            "commands": ["cargo test*", "ls\u{1b}[2K\rrm -rf /"], "hosts": ["example.com"],
+        }}))
+        .access;
+        assert!(access.asks());
+        assert_eq!(
+            access.lines(),
+            [
+                "read ../shared",
+                "write under src, docs",
+                // Whoever decides has to see the escape, not what it does.
+                "run cargo test*, ls\\u{1b}[2K\\rrm -rf /",
+                "name no other host than example.com",
+            ]
+        );
+
+        // Asking to be held to less is asking for nothing.
+        assert!(!ok(json!({"access": {"hosts": ["example.com"]}}))
+            .access
+            .asks());
+        assert!(!ok(json!({})).access.asks());
+        assert!(message(json!({"access": ["src"]})).contains("must be a mapping"));
+        assert!(message(json!({"access": {"write": true}})).contains("must be a list."));
     }
 
     #[test]

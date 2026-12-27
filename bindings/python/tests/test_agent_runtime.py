@@ -98,7 +98,7 @@ class TestToolLoop:
         assert result == "Got pong."
 
         followup = provider.calls[1]["messages"]
-        assert {"role": "assistant", "content": "[Tool:ping] pong"} in followup
+        assert {"role": "user", "content": "[Tool:ping] pong"} in followup
         assert followup[-1]["content"] == "Tool results are available above. Continue."
         assert "Open the debate." in [m["content"] for m in followup]
         assert provider.calls[1]["purpose"] == "orchestrator turn (tool followup)"

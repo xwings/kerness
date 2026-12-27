@@ -6,9 +6,8 @@ The version is declared once, as ``[workspace.package] version`` in the root
 with. That chain runs through maturin and a rebuild, so this file checks the
 number that arrives rather than the one that was written.
 
-The built-in gameplans, personas, and skills are the one thing still declared
-twice, because two distributions need them: once inside the Rust crate and once
-inside the Python package. Nothing in the build keeps that pair in step.
+The built-in gameplans, roles, personas, and skills are compiled into the
+extension, which leaves the same question to ask of them.
 """
 
 import importlib
@@ -17,9 +16,13 @@ from pathlib import Path
 
 import kerness
 
+from kerness.gameplan_loader import list_builtin_gameplans, load_gameplan
+from kerness.persona_loader import list_builtin_personas
+from kerness.role_loader import list_builtin_roles
+from kerness.skill_loader import list_builtin_skills
+
 ROOT = Path(__file__).resolve().parents[3]
 CRATE_ASSETS = ROOT / "crates" / "kerness" / "assets"
-PACKAGE_ASSETS = Path(kerness.__file__).resolve().parent
 
 
 def _workspace_version() -> str:
@@ -39,22 +42,24 @@ def test_the_package_reports_the_workspace_version():
     assert kerness.__version__ == _workspace_version()
 
 
-def test_the_crate_and_the_package_ship_the_same_assets():
-    """A Rust caller and a Python caller who both load ``debate`` have to get
-    the same gameplan. The crate cannot read the package's copy — it is not
-    there when the crate is used alone — so the file exists twice, and a fix
-    applied to one copy silently leaves the other wrong."""
-    for kind in ("gameplans", "roles", "personas", "skills"):
-        crate = {
-            path.relative_to(CRATE_ASSETS): path.read_text(encoding="utf-8")
-            for path in sorted((CRATE_ASSETS / kind).rglob("*.md"))
-        }
-        package = {
-            path.relative_to(PACKAGE_ASSETS): path.read_text(encoding="utf-8")
-            for path in sorted((PACKAGE_ASSETS / kind).rglob("*.md"))
-        }
-        assert crate, f"the crate ships no {kind}"
-        assert crate == package
+def test_the_extension_carries_the_assets_of_this_tree():
+    """An extension built before an asset was added or edited still loads and
+    still answers, with the old set."""
+    for kind, pattern, built_in in (
+        ("gameplans", "*.md", list_builtin_gameplans()),
+        ("roles", "*.md", list_builtin_roles()),
+        ("personas", "*.md", list_builtin_personas()),
+        ("skills", "*/SKILL.md", list_builtin_skills()),
+    ):
+        files = (CRATE_ASSETS / kind).glob(pattern)
+        names = sorted(
+            path.parent.name if path.name == "SKILL.md" else path.stem for path in files
+        )
+        assert names, f"the crate ships no {kind}"
+        assert built_in == names
+    for name in list_builtin_gameplans():
+        written = (CRATE_ASSETS / "gameplans" / f"{name}.md").read_text(encoding="utf-8")
+        assert load_gameplan(name).raw_text == written
 
 
 def _public_modules() -> list[str]:

@@ -23,7 +23,10 @@
 //! provider. The limit is a compaction trigger, not a billing figure, and
 //! every name here says `estimate`.
 
+use serde_json::Value;
+
 use crate::conversation::{ChatMessage, Turn};
+use crate::pyfmt::json_dumps;
 
 /// Characters per token.
 ///
@@ -63,14 +66,28 @@ pub fn estimate_tokens(text: &str) -> usize {
     text.chars().count() / CHARS_PER_TOKEN
 }
 
+/// Estimate the tokens one provider-shaped message costs, whatever its shape.
+pub(crate) fn estimate_message(message: &Value) -> usize {
+    let Some(fields) = message.as_object() else {
+        return 0;
+    };
+    let cost = |(key, value): (&String, &Value)| match value {
+        _ if key == "role" => 0,
+        Value::String(text) => estimate_tokens(text),
+        Value::Null => 0,
+        other => estimate_tokens(&json_dumps(other)),
+    };
+    fields.iter().map(cost).sum()
+}
+
 /// Estimate the tokens a rendered conversation costs.
 ///
-/// Counts the *rendered* form, because that is what reaches the provider — an
-/// assistant turn regains its `[Speaker]` prefix on the way out.
+/// Counts the *rendered* form, because that is what reaches the provider —
+/// every speaker but the one being asked is named on the way out.
 pub fn estimate_turns(turns: &[Turn]) -> usize {
     turns
         .iter()
-        .map(|turn| estimate_tokens(&turn.render().content))
+        .map(|turn| estimate_tokens(&turn.render("").content))
         .sum()
 }
 
@@ -147,7 +164,7 @@ where
 pub fn summary_request(turns: &[Turn]) -> Vec<ChatMessage> {
     let rendered = turns
         .iter()
-        .map(|turn| turn.render().content)
+        .map(|turn| turn.render("").content)
         .collect::<Vec<_>>()
         .join("\n");
     vec![

@@ -18,6 +18,7 @@ use serde_json::Value;
 use crate::assets;
 use crate::error::{Error, Result};
 use crate::pyfmt;
+use crate::utils::closest;
 
 /// Directories a skill may bundle alongside its `SKILL.md`.
 pub const BUNDLE_DIRS: [&str; 2] = ["scripts", "references"];
@@ -49,6 +50,9 @@ pub struct SkillConfig {
     /// granted automatically for built-ins and not for skills loaded from
     /// arbitrary paths.
     pub builtin: bool,
+    /// Whether it is as good as built in: a harness file the caller trusts
+    /// named it. The loader never says so, because it cannot know who asked.
+    pub trusted: bool,
 }
 
 impl SkillConfig {
@@ -76,11 +80,20 @@ fn skills_dir() -> PathBuf {
 /// `.md` — it is resolved as-is first, then relative to the built-in `skills/`
 /// directory. Otherwise it names a built-in skill.
 pub fn load_skill(name_or_path: &str) -> Result<SkillConfig> {
-    let path = resolve_skill_path(name_or_path)?;
+    load_skill_from(name_or_path, &[])
+}
+
+/// [`load_skill`], with *search* tried between the working directory and the
+/// built-ins, as roles and personas are. A bare name is looked for in the
+/// `skills/` of each, and in the built-in one after that.
+///
+/// The session passes the harness file's own directory, so a harness and the
+/// skills it was written with travel together.
+pub fn load_skill_from(name_or_path: &str, search: &[PathBuf]) -> Result<SkillConfig> {
+    let path = resolve_skill_path(name_or_path, search)?;
     let source = path.display().to_string();
 
-    let text =
-        std::fs::read_to_string(&path).map_err(|err| Error::Io(format!("{source}: {err}")))?;
+    let text = assets::read(&path).map_err(|err| Error::Io(format!("{source}: {err}")))?;
     let (meta, body) = assets::split_frontmatter(&text, "Skill", &source)?;
 
     let name = assets::text_field(&meta, "name");
@@ -106,25 +119,20 @@ pub fn load_skill(name_or_path: &str) -> Result<SkillConfig> {
             .unwrap_or_default(),
         base_dir,
         builtin: is_builtin(&path),
+        trusted: false,
     })
 }
 
 /// The names of all built-in skills.
 pub fn list_builtin_skills() -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(skills_dir()) else {
-        return Vec::new();
-    };
-    let mut names: Vec<String> = entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.join("SKILL.md").exists())
+    assets::children(&skills_dir())
+        .into_iter()
+        .filter(|path| assets::is_file(&path.join("SKILL.md")))
         .filter_map(|path| {
             path.file_name()
                 .map(|name| name.to_string_lossy().into_owned())
         })
-        .collect();
-    names.sort();
-    names
+        .collect()
 }
 
 /// Whether *path* lives inside the package's own skills directory.
@@ -134,6 +142,9 @@ pub fn list_builtin_skills() -> Vec<String> {
 /// `skills/` from anywhere on disk would otherwise widen the grant to whatever
 /// it points at.
 fn is_builtin(path: &Path) -> bool {
+    if assets::is_compiled_in(path) {
+        return true;
+    }
     let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let root = skills_dir();
     let root = std::fs::canonicalize(&root).unwrap_or(root);
@@ -184,36 +195,53 @@ fn parse_tool_list(value: Option<&Value>, key: &str, source: &str) -> Result<Opt
 }
 
 /// Resolve a skill name or path to an existing file.
-fn resolve_skill_path(name_or_path: &str) -> Result<PathBuf> {
+fn resolve_skill_path(name_or_path: &str, search: &[PathBuf]) -> Result<PathBuf> {
     let is_path =
         name_or_path.contains('/') || name_or_path.contains('\\') || name_or_path.ends_with(".md");
 
     if is_path {
-        if let Some(found) = resolve_skill_candidate(Path::new(name_or_path)) {
+        let candidates = assets::candidates(name_or_path, search, &skills_dir());
+        if let Some(found) = candidates
+            .iter()
+            .find_map(|path| resolve_skill_candidate(path))
+        {
             return Ok(found);
         }
-        if let Some(found) = resolve_skill_candidate(&skills_dir().join(name_or_path)) {
-            return Ok(found);
-        }
+        let tried: Vec<String> = candidates
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect();
         return Err(Error::NotFound(format!(
-            "Skill file not found: {name_or_path}"
+            "Skill file not found: {name_or_path}. Tried: {}.",
+            tried.join(", ")
         )));
     }
 
-    let directory = skills_dir().join(name_or_path);
-    resolve_skill_candidate(&directory)
-        .ok_or_else(|| Error::NotFound(format!("Skill file not found: {}", directory.display())))
+    let beside = search.iter().map(|directory| directory.join("skills"));
+    beside
+        .chain([skills_dir()])
+        .find_map(|directory| resolve_skill_candidate(&directory.join(name_or_path)))
+        .ok_or_else(|| {
+            let known = list_builtin_skills();
+            let meant = closest(name_or_path, known.iter().map(String::as_str))
+                .map(|name| format!(" Did you mean '{name}'?"))
+                .unwrap_or_default();
+            Error::NotFound(format!(
+                "Skill not found: '{name_or_path}'.{meant} Built in are {}. One of your own is \
+                 skills/{name_or_path}/SKILL.md beside the harness file, or anywhere else when it \
+                 is named by its path.",
+                known.join(", ")
+            ))
+        })
 }
 
 /// A directory holding a `SKILL.md` means that file; a file means itself.
 fn resolve_skill_candidate(candidate: &Path) -> Option<PathBuf> {
-    if candidate.is_dir() {
-        let skill_md = candidate.join("SKILL.md");
-        if skill_md.exists() {
-            return Some(skill_md);
-        }
+    let skill_md = candidate.join("SKILL.md");
+    if assets::is_file(&skill_md) {
+        return Some(skill_md);
     }
-    candidate.is_file().then(|| candidate.to_path_buf())
+    assets::is_file(candidate).then(|| candidate.to_path_buf())
 }
 
 fn validate_skill_name(name: &str, path: &Path, source: &str) -> Result<()> {
@@ -286,6 +314,36 @@ mod tests {
         }
     }
 
+    /// It is what the harness was written with, and it has none of the trust
+    /// that a built-in one has.
+    #[test]
+    fn a_bare_name_finds_what_lies_beside_the_harness_first() {
+        let dir = TempDir::new("beside");
+        for name in ["house-style", "summarize"] {
+            dir.write(
+                &format!("skills/{name}/SKILL.md"),
+                &format!("---\nname: {name}\ndescription: Ours.\n---\n\nBody.\n"),
+            );
+        }
+        let search = [PathBuf::from(dir.text())];
+        for name in ["house-style", "summarize"] {
+            let skill = load_skill_from(name, &search).expect("it is there");
+            assert_eq!(skill.description, "Ours.");
+            assert!(!skill.builtin);
+        }
+        assert!(
+            load_skill_from("challenge", &search)
+                .expect("built in")
+                .builtin
+        );
+
+        let error = load_skill_from("summarise", &search).expect_err("a typo");
+        let error = error.to_string();
+        for expected in ["Did you mean 'summarize'?", "skills/summarise/SKILL.md"] {
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
     #[test]
     fn a_custom_skill_loads_from_a_path() {
         let dir = TempDir::new("custom");
@@ -296,7 +354,7 @@ mod tests {
     }
 
     #[test]
-    fn the_builtins_are_enumerated_from_disk_and_sorted() {
+    fn the_builtins_are_enumerated_and_sorted() {
         let skills = list_builtin_skills();
         for expected in ["summarize", "fact-check", "challenge"] {
             assert!(skills.iter().any(|name| name == expected), "{skills:?}");

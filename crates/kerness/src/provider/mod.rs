@@ -4,13 +4,22 @@
 //! parts every backend shares — the retry budget, the empty-reply guard, and
 //! the one-way fallback from native tool calling to the text protocol — so a
 //! new backend only has to write one request and read one response.
+//!
+//! The built-in backends send what their caller asked for and nothing else. A
+//! sampling setting nobody chose is left out rather than filled in, because
+//! models disagree about which ones they accept: current Claude models answer a
+//! `temperature` with a 400, whatever its value.
 
+mod assemble;
 mod claude;
 mod custom;
+mod messages;
 mod openai;
 mod openrouter;
+mod registry;
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 
@@ -18,17 +27,22 @@ use crate::error::{Error, Result};
 use crate::http::{self, Headers};
 use crate::logging;
 use crate::pyfmt;
+use crate::stream;
 use crate::tooling::{ToolCall, ToolSpec};
 use crate::toolschema::{parse_openai_tool_calls, tool_schemas, ToolDialect};
 use crate::usage;
-use crate::utils::retry;
+use crate::utils::keyword_in_text;
+
+use assemble::{Assemble, ChatChunks};
 
 pub use claude::{
     ClaudeConfig, ClaudeCredential, ClaudeProvider, CLAUDE_BASE_URL, DEFAULT_CLAUDE_MAX_TOKENS,
 };
 pub use custom::{CustomConfig, CustomProvider};
+pub use messages::convert_messages_for_claude;
 pub use openai::{OpenAiConfig, OpenAiProvider, OPENAI_BASE_URL};
 pub use openrouter::{OpenRouterConfig, OpenRouterProvider, OPENROUTER_BASE_URL};
+pub use registry::{connect, fallback_model, known_providers, ModelRef, MODEL_VARIABLE};
 
 /// The request defaults every built-in backend starts from.
 ///
@@ -37,15 +51,22 @@ pub use openrouter::{OpenRouterConfig, OpenRouterProvider, OPENROUTER_BASE_URL};
 /// constructors. Two literals for one contract drift apart silently; a
 /// constant both sides name cannot. This is the rule the base URLs already
 /// follow.
-pub const DEFAULT_REQUEST_TIMEOUT_SEC: u64 = 60;
+///
+/// Ten minutes, because the wait covers the whole reply: a model that thinks
+/// before it answers a long prompt passes a minute routinely, and giving up on
+/// one costs the tokens it had already produced.
+pub const DEFAULT_REQUEST_TIMEOUT_SEC: u64 = 600;
 /// Extra attempts after the first, so this many retries means this many + 1 calls.
 pub const DEFAULT_RETRIES: u32 = 2;
 /// Seconds to wait before the first retry; later waits grow by this amount.
 pub const DEFAULT_BACKOFF_SEC: f64 = 2.0;
-/// The sampling temperature a backend asks for when its caller names none.
-pub const DEFAULT_TEMPERATURE: f64 = 1.0;
-/// The nucleus-sampling mass a backend asks for when its caller names none.
-pub const DEFAULT_TOP_P: f64 = 1.0;
+
+/// The longest wait a service may ask for and get.
+///
+/// Past this the request is retried on the ordinary schedule instead. A run
+/// that goes silent for ten minutes on a header's say-so is worse than one that
+/// reports the limit it hit.
+const MAX_RETRY_AFTER_SEC: u64 = 60;
 
 /// How hard the model should think before answering.
 ///
@@ -138,14 +159,26 @@ impl ProviderResponse {
             ..ProviderResponse::default()
         }
     }
+
+    /// Whether the model ran out of room rather than out of things to say.
+    ///
+    /// What such a reply ends with is not what the model meant to end with. Its
+    /// text is only short; its last tool call may be missing half its
+    /// arguments and still parse.
+    pub fn cut_off(&self) -> bool {
+        matches!(
+            self.stop_reason.as_str(),
+            "length" | "max_tokens" | "model_context_window_exceeded"
+        )
+    }
 }
 
 /// The state [`Provider`]'s supplied methods keep, which a trait cannot hold.
 ///
-/// Every backend owns one and hands it back from [`Provider::base`]. Both
+/// Every backend owns one and hands it back from [`Provider::base`]. The
 /// degrade latches are atomic rather than behind a lock because each only ever
 /// moves in one direction, so a racing pair of turns cannot disagree about
-/// where either ended up.
+/// where any of them ended up.
 #[derive(Debug)]
 pub struct ProviderBase {
     retries: u32,
@@ -154,6 +187,8 @@ pub struct ProviderBase {
     context_window: Option<usize>,
     native_tools_disabled: AtomicBool,
     reasoning_effort_disabled: AtomicBool,
+    prompt_cache_disabled: AtomicBool,
+    streaming_disabled: AtomicBool,
 }
 
 impl ProviderBase {
@@ -166,6 +201,8 @@ impl ProviderBase {
             context_window: None,
             native_tools_disabled: AtomicBool::new(false),
             reasoning_effort_disabled: AtomicBool::new(false),
+            prompt_cache_disabled: AtomicBool::new(false),
+            streaming_disabled: AtomicBool::new(false),
         }
     }
 
@@ -178,6 +215,71 @@ impl ProviderBase {
     pub fn with_context_window(mut self, tokens: Option<usize>) -> Self {
         self.context_window = tokens;
         self
+    }
+
+    /// Whether to mark the prompt for caching.
+    fn caches_prompts(&self) -> bool {
+        !self.prompt_cache_disabled.load(Ordering::Relaxed)
+    }
+
+    /// Whether this reply should arrive as it is written.
+    fn streams(&self) -> bool {
+        !self.streaming_disabled.load(Ordering::Relaxed) && stream::listening() && http::streams()
+    }
+
+    /// Stop sending a part of the request the framework added on its own
+    /// account, if *error* names one, and report whether it did.
+    ///
+    /// The caller never asked for a cache marker or for a stream, so a gateway
+    /// that knows neither word is not a problem to report to them. True once
+    /// per part, for the reason [`Provider::note_reasoning_effort_rejected`]
+    /// gives.
+    fn note_extra_rejected(&self, provider: &str, error: &Error) -> bool {
+        let Some((status_code, body)) = interpretable_refusal(error) else {
+            return false;
+        };
+        let parts: [(&str, &[&str], &AtomicBool); 2] = [
+            (
+                "prompt caching",
+                &["cache_control"],
+                &self.prompt_cache_disabled,
+            ),
+            (
+                "streaming",
+                &["stream", "stream_options"],
+                &self.streaming_disabled,
+            ),
+        ];
+        for (what, names, latch) in parts {
+            if names.iter().any(|name| keyword_in_text(&body, name))
+                && !latch.swap(true, Ordering::Relaxed)
+            {
+                logging::warning(&format!(
+                    "Provider {provider} rejected {what} (HTTP {status_code}: {}); \
+                     leaving it out for the rest of this session.",
+                    excerpt(error)
+                ));
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Seconds to wait before the attempt that follows failure number
+    /// *failures*.
+    fn wait_after(&self, failures: u32, error: &Error) -> f64 {
+        let scheduled = match self.interval_sec {
+            Some(fixed) if fixed > 0.0 => fixed,
+            _ => self.backoff_sec * f64::from(failures),
+        };
+        let asked = match error {
+            Error::ProviderHttp {
+                retry_after_sec: Some(seconds),
+                ..
+            } if *seconds <= MAX_RETRY_AFTER_SEC => *seconds as f64,
+            _ => 0.0,
+        };
+        scheduled.max(asked)
     }
 }
 
@@ -280,11 +382,12 @@ pub trait Provider: Send + Sync {
         supplied_note_reasoning_effort_rejected(self, error)
     }
 
-    /// Send a chat request, retrying on failure.
+    /// Send a chat request, retrying a failure that could end differently.
     ///
     /// *purpose* names the call in the failure message. An endpoint that
-    /// rejects the tool schemas, or the effort level, is retried once without
-    /// the part it refused rather than failing the turn.
+    /// rejects the tool schemas, or the effort level, is asked again at once
+    /// without the part it refused rather than failing the turn. A failure that
+    /// would repeat itself — a bad key, a refusal — is reported at once.
     fn chat_with_retries(
         &self,
         model: &str,
@@ -355,7 +458,7 @@ pub fn supplied_effective_effort<P: Provider + ?Sized>(
     Some(effort)
 }
 
-/// The status and lowercased body of a refusal both latches can interpret, or
+/// The status and lowercased body of a refusal the latches can interpret, or
 /// `None` for anything else.
 ///
 /// Only these three codes mean "your request"; a 500 or a timeout says nothing
@@ -372,6 +475,34 @@ fn interpretable_refusal(error: &Error) -> Option<(u16, String)> {
     matches!(status_code, 400 | 404 | 422).then(|| (*status_code, body.to_lowercase()))
 }
 
+/// The start of what the endpoint said, for a log line.
+///
+/// A latch acts on a guess about what a message meant. Quoting the message is
+/// what lets a reader notice a wrong one.
+fn excerpt(error: &Error) -> String {
+    let Error::ProviderHttp { body, .. } = error else {
+        return error.to_string();
+    };
+    let body = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    match body.char_indices().nth(200) {
+        Some((end, _)) => format!("{}...", &body[..end]),
+        None => body,
+    }
+}
+
+/// Names that appear in a complaint about the *conversation* — a result with no
+/// call before it, a call whose result never came — or about one badly written
+/// call. All of them come from an endpoint that supports tools, so none is a
+/// reason to stop offering any.
+const NOT_ABOUT_SUPPORT: [&str; 6] = [
+    "tool_result",
+    "tool_use_id",
+    "tool_call_id",
+    "role 'tool'",
+    "role \\\"tool\\\"",
+    "tool_use_failed",
+];
+
 /// The body of [`Provider::note_native_tools_rejected`].
 pub fn supplied_note_native_tools_rejected<P: Provider + ?Sized>(
     provider: &P,
@@ -380,13 +511,14 @@ pub fn supplied_note_native_tools_rejected<P: Provider + ?Sized>(
     let Some((status_code, body)) = interpretable_refusal(error) else {
         return false;
     };
-    if !body.contains("tool") {
+    if !body.contains("tool") || NOT_ABOUT_SUPPORT.iter().any(|name| body.contains(name)) {
         return false;
     }
     logging::warning(&format!(
-        "Provider {} rejected native tool calling (HTTP {status_code}); \
+        "Provider {} rejected native tool calling (HTTP {status_code}: {}); \
          falling back to the text protocol for the rest of this session.",
-        provider.name()
+        provider.name(),
+        excerpt(error)
     ));
     provider
         .base()
@@ -421,9 +553,10 @@ pub fn supplied_note_reasoning_effort_rejected<P: Provider + ?Sized>(
         return false;
     }
     logging::warning(&format!(
-        "Provider {} rejected the reasoning effort parameter (HTTP {status_code}); \
+        "Provider {} rejected the reasoning effort parameter (HTTP {status_code}: {}); \
          omitting it for the rest of this session.",
-        provider.name()
+        provider.name(),
+        excerpt(error)
     ));
     true
 }
@@ -438,46 +571,93 @@ pub fn supplied_chat_with_retries<P: Provider + ?Sized>(
     effort: ReasoningEffort,
 ) -> Result<ProviderResponse> {
     let base = provider.base();
-    let attempt = || {
-        let response = usage::observe_provider_call(provider.name(), model, purpose, || {
-            provider.chat_dispatch(model, messages, tools, effort)
-        })?;
-        // A native tool-use response legitimately carries empty text, so
-        // emptiness is only an error when there is no tool call either.
-        if response.content.trim().is_empty() && response.tool_calls.is_empty() {
-            let stop = if response.stop_reason.is_empty() {
-                String::new()
-            } else {
-                format!(" (stop reason: {})", response.stop_reason)
-            };
-            return Err(Error::ProviderEmpty(format!(
-                "Empty response from {model} for {purpose}{stop}"
-            )));
-        }
-        Ok(response)
-    };
-    match retry(attempt, base.retries, base.backoff_sec, base.interval_sec) {
-        Ok(response) => Ok(response),
-        Err(error) if error.is_provider() => {
-            if tools.is_some_and(|tools| !tools.is_empty())
-                && provider.note_native_tools_rejected(&error)
-            {
-                return provider.chat_with_retries(model, messages, purpose, None, effort);
-            }
-            // Tools first: a body naming both drops the schemas, and the effort
-            // latch gets its own turn if the next attempt fails the same way.
-            if provider.note_reasoning_effort_rejected(&error) {
-                return provider.chat_with_retries(model, messages, purpose, tools, effort);
-            }
-            Err(error)
-        }
-        Err(error) => {
-            logging::warning(&format!("Provider failed for {purpose}: {error}"));
-            Err(Error::provider(format!(
-                "All retries exhausted for {purpose}: {error}"
-            )))
-        }
+    let mut tools = tools.filter(|tools| !tools.is_empty());
+    let mut dropped_effort = false;
+    let mut failures = 0;
+    if stream::stopped() {
+        return Err(stream::given_up());
     }
+    loop {
+        let answer = usage::observe_provider_call(provider.name(), model, purpose, || {
+            provider.chat_dispatch(model, messages, tools, effort)
+        });
+        let error = match answer {
+            // A native tool-use response legitimately carries empty text, so
+            // emptiness is only an error when there is no tool call either.
+            Ok(response)
+                if response.content.trim().is_empty() && response.tool_calls.is_empty() =>
+            {
+                let error = empty_reply(&response, model, purpose);
+                if response.cut_off() {
+                    // The same request would run into the same limit, at the
+                    // same price.
+                    return Err(error);
+                }
+                error
+            }
+            Ok(response) => return Ok(response),
+            Err(error) => error,
+        };
+        // Whatever a listener saw of this attempt belongs to no reply.
+        stream::discard();
+        if usage::calls_are_over() || stream::stopped() {
+            return Err(error);
+        }
+
+        // A refused part is left out and the request sent again at once. This
+        // spends nothing from the retry budget: the endpoint answered, and
+        // waiting would not change what it said. Tools go first, so a body
+        // naming both drops the schemas, and the level gets its own turn if the
+        // next attempt fails the same way. Each is tried once per call even if
+        // an overridden latch says yes for ever.
+        if error.is_provider() {
+            if tools.is_some() && provider.note_native_tools_rejected(&error) {
+                tools = None;
+                continue;
+            }
+            if !dropped_effort && provider.note_reasoning_effort_rejected(&error) {
+                dropped_effort = true;
+                continue;
+            }
+            if base.note_extra_rejected(provider.name(), &error) {
+                continue;
+            }
+        }
+
+        if failures < base.retries && error.is_transient() {
+            failures += 1;
+            let wait = base.wait_after(failures, &error);
+            if wait > 0.0 {
+                stream::pause(Duration::from_secs_f64(wait));
+            }
+            if stream::stopped() {
+                return Err(error);
+            }
+            continue;
+        }
+        if error.is_provider() {
+            return Err(error);
+        }
+        logging::warning(&format!("Provider failed for {purpose}: {error}"));
+        return Err(Error::provider(format!(
+            "All retries exhausted for {purpose}: {error}"
+        )));
+    }
+}
+
+/// Describe a reply with nothing in it, and what to do about the one kind the
+/// caller can fix.
+fn empty_reply(response: &ProviderResponse, model: &str, purpose: &str) -> Error {
+    let mut message = format!("Empty response from {model} for {purpose}");
+    if !response.stop_reason.is_empty() {
+        message.push_str(&format!(" (stop reason: {})", response.stop_reason));
+    }
+    if response.cut_off() {
+        message.push_str(
+            ". The model spent its whole output limit before writing an answer; raise max_tokens.",
+        );
+    }
+    Error::ProviderEmpty(message)
 }
 
 /// The body of [`Provider::chat_dispatch`].
@@ -500,31 +680,96 @@ pub fn supplied_chat_dispatch<P: Provider + ?Sized>(
 
 /// The body every OpenAI-compatible endpoint takes, before the parts that
 /// differ between backends.
+///
+/// *max_tokens* is a pair because the endpoints disagree about the name of the
+/// limit as well as about whether it is required.
 fn chat_completions_payload(
     model: &str,
     messages: &[Value],
-    temperature: f64,
-    top_p: f64,
-    max_tokens: Option<i64>,
+    temperature: Option<f64>,
+    top_p: Option<f64>,
+    max_tokens: (&str, Option<i64>),
 ) -> Map<String, Value> {
     let mut payload = Map::new();
     payload.insert("model".to_string(), json!(model));
-    payload.insert("messages".to_string(), json!(messages));
-    payload.insert("temperature".to_string(), json!(temperature));
-    payload.insert("top_p".to_string(), json!(top_p));
+    payload.insert(
+        "messages".to_string(),
+        Value::Array(messages::merged(messages)),
+    );
     payload.insert("stream".to_string(), json!(false));
-    if let Some(max_tokens) = max_tokens {
-        payload.insert("max_tokens".to_string(), json!(max_tokens));
+    for (name, value) in [
+        ("temperature", temperature.map(|value| json!(value))),
+        ("top_p", top_p.map(|value| json!(value))),
+        (max_tokens.0, max_tokens.1.map(|value| json!(value))),
+    ] {
+        if let Some(value) = value {
+            payload.insert(name.to_string(), value);
+        }
     }
     payload
 }
 
-/// The `Bearer` credential header pair, plus the JSON content type.
-fn bearer_headers(token: &str) -> crate::http::Headers {
-    vec![
-        ("Authorization".to_string(), format!("Bearer {token}")),
-        ("Content-Type".to_string(), "application/json".to_string()),
-    ]
+/// Send *payload* and return the reply as one body, showing it to whoever is
+/// listening as it is written.
+fn request<A: Assemble>(
+    base: &ProviderBase,
+    url: &str,
+    mut payload: Map<String, Value>,
+    headers: &Headers,
+    timeout_sec: u64,
+) -> Result<Value> {
+    if !base.streams() {
+        return http::post_json(url, &Value::Object(payload), headers, timeout_sec);
+    }
+    A::request(&mut payload);
+    let mut reply = A::default();
+    let whole = http::post_events(
+        url,
+        &Value::Object(payload),
+        headers,
+        timeout_sec,
+        &mut |data| {
+            // A transport of the host's need not ask.
+            if stream::stopped() {
+                return Err(stream::given_up());
+            }
+            reply.event(data)
+        },
+    )?;
+    match whole {
+        Some(body) => Ok(body),
+        None => reply.finish().ok_or_else(|| Error::ProviderNetwork {
+            url: url.to_string(),
+            cause: "the connection closed before the reply was complete".to_string(),
+        }),
+    }
+}
+
+/// The headers of a request with the caller's own merged over them.
+fn with_extra_headers(mut headers: Headers, extra: &Headers) -> Headers {
+    for (name, value) in extra {
+        match headers
+            .iter_mut()
+            .find(|(existing, _)| existing.eq_ignore_ascii_case(name))
+        {
+            Some(slot) => slot.1 = value.clone(),
+            None => headers.push((name.clone(), value.clone())),
+        }
+    }
+    headers
+}
+
+/// The `Bearer` credential header, plus the JSON content type.
+///
+/// A server that wants no key gets no credential. A bare `Bearer` with nothing
+/// after it is not one, and some proxies answer it with a 401.
+fn bearer_headers(token: &str) -> Headers {
+    let mut headers = Headers::new();
+    if !token.is_empty() {
+        headers.push(("Authorization".to_string(), format!("Bearer {token}")));
+    }
+    headers.push(("Content-Type".to_string(), "application/json".to_string()));
+    headers
 }
 
 /// A body that is not the shape the API documents.
@@ -551,7 +796,7 @@ fn check_api_error(response: &Value, model: &str) -> Result<()> {
 }
 
 fn rejected_response(model: &str, response: &Value, reason: &str) -> Error {
-    Error::provider(format!(
+    Error::ProviderRefused(format!(
         "Provider response from {model} indicates {reason}: {}",
         pyfmt::repr(response)
     ))
@@ -615,12 +860,22 @@ fn openai_response(response: &Value, model: &str) -> Result<(String, Vec<ToolCal
     if content.is_none() && tool_calls.is_empty() {
         return Err(unexpected_response(model, response));
     }
-    let content = content
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim()
-        .to_string();
+    let content = content.map(message_text).unwrap_or_default();
     Ok((content, tool_calls, finish_reason))
+}
+
+/// The text of a message whose content is a string, or a list of parts among
+/// which some vendors put the model's reasoning beside its answer.
+fn message_text(content: &Value) -> String {
+    let text = match content {
+        Value::Array(parts) => parts
+            .iter()
+            .filter(|part| part["type"] == "text")
+            .filter_map(|part| part["text"].as_str())
+            .collect(),
+        other => other.as_str().unwrap_or_default().to_string(),
+    };
+    text.trim().to_string()
 }
 
 /// POST a chat-completions payload and read the reply into a response.
@@ -632,6 +887,7 @@ fn openai_response(response: &Value, model: &str) -> Result<(String, Vec<ToolCal
 /// only [`OpenAiProvider`] asks for a schema, so it is left `None` here and
 /// filled in by the one caller that wants it.
 fn post_chat_completions(
+    base: &ProviderBase,
     base_url: &str,
     payload: Map<String, Value>,
     headers: &Headers,
@@ -639,7 +895,7 @@ fn post_chat_completions(
     model: &str,
 ) -> Result<ProviderResponse> {
     let url = format!("{base_url}/chat/completions");
-    let response = http::post_json(&url, &Value::Object(payload), headers, timeout_sec)?;
+    let response = request::<ChatChunks>(base, &url, payload, headers, timeout_sec)?;
     let (content, tool_calls, stop_reason) = openai_response(&response, model)?;
     Ok(ProviderResponse {
         content,
@@ -650,24 +906,6 @@ fn post_chat_completions(
         stop_reason,
         raw: response,
     })
-}
-
-/// Lift the system prompt out of *messages* for the Claude API.
-///
-/// Anthropic takes it as a top-level field; leaving it in the messages list is
-/// a 400. Every system message is taken, not just the first — dropping a
-/// second one would silently lose half the instructions.
-pub fn convert_messages_for_claude(messages: &[Value]) -> (String, Vec<Value>) {
-    let mut system_parts: Vec<&str> = Vec::new();
-    let mut filtered: Vec<Value> = Vec::new();
-    for message in messages {
-        if message.get("role").and_then(Value::as_str) == Some("system") {
-            system_parts.push(message.get("content").and_then(Value::as_str).unwrap_or(""));
-        } else {
-            filtered.push(message.clone());
-        }
-    }
-    (system_parts.join("\n"), filtered)
 }
 
 /// Join the text blocks of a Claude response.
@@ -798,12 +1036,15 @@ mod tests {
     }
 
     /// The transport is process-global, so provider tests take turns.
-    fn install(replies: Vec<Result<Value>>) -> (MutexGuard<'static, ()>, Arc<Recorder>) {
+    fn take_the_transport() -> MutexGuard<'static, ()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        let guard = LOCK
-            .get_or_init(|| Mutex::new(()))
+        LOCK.get_or_init(|| Mutex::new(()))
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn install(replies: Vec<Result<Value>>) -> (MutexGuard<'static, ()>, Arc<Recorder>) {
+        let guard = take_the_transport();
         let recorder = Arc::new(Recorder {
             calls: Mutex::new(Vec::new()),
             replies: Mutex::new(replies.into()),
@@ -1139,29 +1380,6 @@ mod tests {
     }
 
     #[test]
-    fn every_system_message_is_lifted_out_and_none_is_lost() {
-        let (system, filtered) = convert_messages_for_claude(&[
-            json!({"role": "system", "content": "Be helpful."}),
-            user("hi"),
-            json!({"role": "assistant", "content": "hello"}),
-        ]);
-        assert_eq!(system, "Be helpful.");
-        assert_eq!(filtered.len(), 2);
-
-        let (system, filtered) = convert_messages_for_claude(&[
-            json!({"role": "system", "content": "First."}),
-            json!({"role": "system", "content": "Second."}),
-            user("hi"),
-        ]);
-        assert_eq!(system, "First.\nSecond.");
-        assert_eq!(filtered.len(), 1);
-
-        let (system, filtered) = convert_messages_for_claude(&[user("hi")]);
-        assert_eq!(system, "");
-        assert_eq!(filtered.len(), 1);
-    }
-
-    #[test]
     fn the_budget_is_spent_only_on_failure_and_then_reported() {
         use crate::usage::{BudgetExceeded, RunBudget, UsageCollector};
 
@@ -1216,12 +1434,11 @@ mod tests {
         assert_eq!(collector.snapshot().totals.failed_operations, 3);
         drop(guard);
 
-        let rejection = Error::ProviderHttp {
-            status_code: 429,
-            url: "https://example.com/v1/chat/completions".to_string(),
-            body: r#"{"error":{"code":"rate_limit_exceeded","message":"Please slow down"}}"#
-                .to_string(),
-        };
+        let rejection = Error::http(
+            429,
+            "https://example.com/v1/chat/completions",
+            r#"{"error":{"code":"rate_limit_exceeded","message":"Please slow down"}}"#,
+        );
         let (guard, recorder) = install(vec![Err(rejection.clone())]);
         assert_eq!(run(&measured()).unwrap_err(), rejection);
         assert_eq!(recorder.count(), 3);
@@ -1393,7 +1610,7 @@ mod tests {
                 let error = provider
                     .chat("m", &[], None, ReasoningEffort::High)
                     .unwrap_err();
-                assert!(matches!(error, Error::Provider(_)), "{error}");
+                assert!(matches!(error, Error::ProviderRefused(_)), "{error}");
                 assert!(
                     error
                         .to_string()
@@ -1467,11 +1684,7 @@ mod tests {
     #[test]
     fn a_400_naming_tools_latches_down_to_text_for_good() {
         let provider = openai("k");
-        let rejection = Error::ProviderHttp {
-            status_code: 400,
-            url: "https://x".to_string(),
-            body: "tools is not supported".to_string(),
-        };
+        let rejection = Error::http(400, "https://x", "tools is not supported");
 
         assert!(provider.note_native_tools_rejected(&rejection));
         assert_eq!(provider.effective_dialect(), ToolDialect::Text);
@@ -1481,16 +1694,16 @@ mod tests {
     #[test]
     fn a_failure_that_is_not_about_tools_does_not_latch() {
         let provider = openai("k");
-        assert!(!provider.note_native_tools_rejected(&Error::ProviderHttp {
-            status_code: 400,
-            url: "https://x".to_string(),
-            body: "invalid api key".to_string(),
-        }));
-        assert!(!provider.note_native_tools_rejected(&Error::ProviderHttp {
-            status_code: 500,
-            url: "https://x".to_string(),
-            body: "tools broke".to_string(),
-        }));
+        assert!(!provider.note_native_tools_rejected(&Error::http(
+            400,
+            "https://x",
+            "invalid api key"
+        )));
+        assert!(!provider.note_native_tools_rejected(&Error::http(
+            500,
+            "https://x",
+            "tools broke"
+        )));
         assert_eq!(provider.effective_dialect(), ToolDialect::Openai);
     }
 
@@ -1529,11 +1742,7 @@ mod tests {
 
         let (_guard, recorder) = install(vec![reply("ok", "m", json!({}))]);
         let latched = openai("k");
-        latched.note_native_tools_rejected(&Error::ProviderHttp {
-            status_code: 400,
-            url: "https://x".to_string(),
-            body: "tools unsupported".to_string(),
-        });
+        latched.note_native_tools_rejected(&Error::http(400, "https://x", "tools unsupported"));
         latched
             .chat("m", &[], Some(&[cmd_spec()]), ReasoningEffort::High)
             .unwrap();
@@ -1697,9 +1906,11 @@ mod tests {
         claude("k")
             .chat("m", &[], None, ReasoningEffort::Minimal)
             .unwrap();
+        // Claude has no word for it. Sent as it is, the refusal would drop the
+        // level, and asking for the least thinking would buy the default.
         assert_eq!(
             recorder.payload()["output_config"],
-            json!({"effort": "minimal"})
+            json!({"effort": "low"})
         );
     }
 
@@ -1729,11 +1940,11 @@ mod tests {
     #[test]
     fn a_400_naming_the_effort_parameter_latches_it_off_for_good() {
         let provider = openai("k");
-        let rejection = Error::ProviderHttp {
-            status_code: 400,
-            url: "https://x".to_string(),
-            body: "Unrecognized request argument supplied: reasoning_effort".to_string(),
-        };
+        let rejection = Error::http(
+            400,
+            "https://x",
+            "Unrecognized request argument supplied: reasoning_effort",
+        );
 
         assert!(provider.note_reasoning_effort_rejected(&rejection));
         assert_eq!(provider.effective_effort(ReasoningEffort::High), None);
@@ -1746,20 +1957,16 @@ mod tests {
     #[test]
     fn a_failure_that_is_not_about_the_effort_parameter_does_not_latch() {
         let provider = openai("k");
-        assert!(
-            !provider.note_reasoning_effort_rejected(&Error::ProviderHttp {
-                status_code: 400,
-                url: "https://x".to_string(),
-                body: "invalid api key".to_string(),
-            })
-        );
-        assert!(
-            !provider.note_reasoning_effort_rejected(&Error::ProviderHttp {
-                status_code: 500,
-                url: "https://x".to_string(),
-                body: "reasoning_effort broke".to_string(),
-            })
-        );
+        assert!(!provider.note_reasoning_effort_rejected(&Error::http(
+            400,
+            "https://x",
+            "invalid api key"
+        )));
+        assert!(!provider.note_reasoning_effort_rejected(&Error::http(
+            500,
+            "https://x",
+            "reasoning_effort broke"
+        )));
         assert_eq!(
             provider.effective_effort(ReasoningEffort::Medium),
             Some(ReasoningEffort::Medium)
@@ -1769,11 +1976,11 @@ mod tests {
     #[test]
     fn a_model_with_no_reasoning_mode_retries_once_without_the_level() {
         let (_guard, recorder) = install(vec![
-            Err(Error::ProviderHttp {
-                status_code: 400,
-                url: "https://x".to_string(),
-                body: "Unsupported parameter: 'reasoning_effort'".to_string(),
-            }),
+            Err(Error::http(
+                400,
+                "https://x",
+                "Unsupported parameter: 'reasoning_effort'",
+            )),
             Ok(json!({"choices": [{"message": {"content": "plain reply"}}], "model": "m"})),
         ]);
         let provider = OpenAiProvider::new(OpenAiConfig {
@@ -1802,11 +2009,11 @@ mod tests {
     /// error reaches the caller rather than the retry going round again.
     #[test]
     fn a_second_refusal_is_reported_rather_than_retried() {
-        let (_guard, recorder) = install(vec![Err(Error::ProviderHttp {
-            status_code: 400,
-            url: "https://x".to_string(),
-            body: "Unsupported parameter: 'reasoning_effort'".to_string(),
-        })]);
+        let (_guard, recorder) = install(vec![Err(Error::http(
+            400,
+            "https://x",
+            "Unsupported parameter: 'reasoning_effort'",
+        ))]);
         let provider = OpenAiProvider::new(OpenAiConfig {
             api_key: "k".to_string(),
             retries: 0,
@@ -1830,11 +2037,7 @@ mod tests {
     #[test]
     fn a_rejected_endpoint_retries_once_without_tools() {
         let (_guard, recorder) = install(vec![
-            Err(Error::ProviderHttp {
-                status_code: 400,
-                url: "https://x".to_string(),
-                body: "tools is not supported".to_string(),
-            }),
+            Err(Error::http(400, "https://x", "tools is not supported")),
             Ok(json!({"choices": [{"message": {"content": "plain reply"}}], "model": "m"})),
         ]);
         let provider = CustomProvider::new(CustomConfig {
@@ -1862,5 +2065,473 @@ mod tests {
 
         assert_eq!(response.content, "plain reply");
         assert_eq!(recorder.payload().get("tools"), None);
+    }
+
+    /// Every Claude Opus since 4.7 answers a `temperature` with a 400, whatever
+    /// its value, so a default would make the backend useless with all of them.
+    #[test]
+    fn a_setting_nobody_chose_is_not_sent() {
+        let ask = |provider: &dyn Provider, answer: Result<Value>| {
+            let (_guard, recorder) = install(vec![answer]);
+            provider
+                .chat("m", &[user("hi")], None, ReasoningEffort::High)
+                .expect("a reply");
+            recorder.payload()
+        };
+        let chat = || reply("ok", "m", json!({}));
+        let message = || Ok(json!({"content": [{"text": "ok"}], "model": "m"}));
+        for payload in [
+            ask(&openai("k"), chat()),
+            ask(&openrouter("k"), chat()),
+            ask(&custom("https://x/v1"), chat()),
+            ask(&claude("k"), message()),
+        ] {
+            for key in ["temperature", "top_p"] {
+                assert_eq!(payload.get(key), None, "{payload}");
+            }
+        }
+
+        let payload = ask(
+            &OpenAiProvider::new(OpenAiConfig {
+                temperature: Some(0.2),
+                top_p: Some(0.9),
+                max_tokens: Some(500),
+                ..OpenAiConfig::default()
+            })
+            .unwrap(),
+            chat(),
+        );
+        assert_eq!(payload["temperature"], json!(0.2));
+        assert_eq!(payload["top_p"], json!(0.9));
+        assert_eq!(payload["max_completion_tokens"], json!(500));
+        assert_eq!(
+            payload.get("max_tokens"),
+            None,
+            "a reasoning model refuses the old name"
+        );
+
+        let payload = ask(
+            &ClaudeProvider::new(ClaudeConfig {
+                temperature: Some(0.5),
+                extra_body: json!({"service_tier": "auto"}).as_object().unwrap().clone(),
+                extra_headers: vec![("X-Api-Key".to_string(), "gateway".to_string())],
+                ..ClaudeConfig::default()
+            }),
+            message(),
+        );
+        assert_eq!(payload["temperature"], json!(0.5));
+        assert_eq!(payload["service_tier"], json!("auto"));
+    }
+
+    #[test]
+    fn a_header_the_caller_names_replaces_ours_however_it_is_spelled() {
+        let headers = with_extra_headers(
+            bearer_headers("ours"),
+            &vec![
+                ("authorization".to_string(), "theirs".to_string()),
+                ("X-Extra".to_string(), "1".to_string()),
+            ],
+        );
+        let named = |name: &str| -> Vec<&str> {
+            headers
+                .iter()
+                .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.as_str())
+                .collect()
+        };
+        assert_eq!(named("Authorization"), ["theirs"]);
+        assert_eq!(named("x-extra"), ["1"]);
+        assert!(
+            !bearer_headers("")
+                .iter()
+                .any(|(name, _)| name == "Authorization"),
+            "a server that wants no key is sent no credential"
+        );
+    }
+
+    /// A provider that would sleep for a minute between attempts, so a test
+    /// that waits even once is a test that visibly hangs.
+    fn slow_to_retry() -> OpenAiProvider {
+        OpenAiProvider::new(OpenAiConfig {
+            api_key: "k".to_string(),
+            retries: 2,
+            backoff_sec: 60.0,
+            ..OpenAiConfig::default()
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_failure_that_would_repeat_itself_is_reported_at_once() {
+        let refusal = Ok(json!({"choices": [
+            {"message": {"content": "", "refusal": "no"}, "finish_reason": "stop"},
+        ]}));
+        let cut_off = Ok(json!({"choices": [
+            {"message": {"content": ""}, "finish_reason": "length"},
+        ]}));
+        for (answer, expected) in [
+            (
+                Err(Error::http(401, "https://x", "invalid api key")),
+                "HTTP 401",
+            ),
+            (
+                Err(Error::http(400, "https://x", "maximum context length")),
+                "HTTP 400",
+            ),
+            (refusal, "indicates refusal"),
+            (cut_off, "raise max_tokens"),
+        ] {
+            let (_guard, recorder) = install(vec![answer]);
+            let error = slow_to_retry()
+                .chat_with_retries("m", &[user("hi")], "turn", None, ReasoningEffort::High)
+                .expect_err("it failed");
+            assert!(error.to_string().contains(expected), "{error}");
+            assert_eq!(recorder.count(), 1, "{expected}");
+        }
+    }
+
+    /// The endpoint answered, so there is nothing to wait for. This used to
+    /// spend the whole retry budget on a request that could not succeed, and
+    /// six seconds with it.
+    #[test]
+    fn a_refused_part_is_left_out_without_waiting() {
+        let (_guard, recorder) = install(vec![
+            Err(Error::http(400, "https://x", "tools are not supported")),
+            Err(Error::http(
+                400,
+                "https://x",
+                "Unsupported parameter: 'reasoning_effort'",
+            )),
+            reply("plain reply", "m", json!({})),
+        ]);
+        let provider = slow_to_retry();
+        let response = provider
+            .chat_with_retries(
+                "m",
+                &[user("hi")],
+                "turn",
+                Some(&[cmd_spec()]),
+                ReasoningEffort::High,
+            )
+            .expect("both parts can go");
+        assert_eq!(response.content, "plain reply");
+        assert_eq!(recorder.count(), 3);
+        let payload = recorder.payload();
+        assert_eq!(payload.get("tools"), None);
+        assert_eq!(payload.get("reasoning_effort"), None);
+    }
+
+    #[test]
+    fn a_service_that_names_a_wait_is_given_it_within_reason() {
+        let asked = |seconds| Error::ProviderHttp {
+            status_code: 429,
+            url: "https://x".to_string(),
+            body: String::new(),
+            retry_after_sec: seconds,
+        };
+        let base = ProviderBase::new(2, 2.0, None);
+        assert_eq!(base.wait_after(1, &asked(None)), 2.0);
+        assert_eq!(base.wait_after(2, &asked(None)), 4.0);
+        assert_eq!(base.wait_after(1, &asked(Some(30))), 30.0);
+        assert_eq!(base.wait_after(2, &asked(Some(1))), 4.0);
+        assert_eq!(
+            base.wait_after(1, &asked(Some(3600))),
+            2.0,
+            "nobody is watching a run that goes silent for an hour"
+        );
+        let fixed = ProviderBase::new(2, 2.0, Some(5.0));
+        assert_eq!(fixed.wait_after(2, &asked(None)), 5.0);
+        assert_eq!(fixed.wait_after(2, &asked(Some(9))), 9.0);
+    }
+
+    /// Each of these comes from an endpoint that supports tools and is telling
+    /// the client about a mistake in one conversation.
+    #[test]
+    fn a_complaint_about_the_conversation_does_not_cost_the_session_its_tools() {
+        for body in [
+            r#"{"error":{"message":"messages.2: `tool_use` ids were found without `tool_result` blocks immediately after: toolu_1"}}"#,
+            r#"{"error":{"message":"An assistant message with 'tool_calls' must be followed by tool messages responding to each 'tool_call_id'."}}"#,
+            r#"{"error":{"message":"Invalid parameter: messages with role 'tool' must be a response to a preceeding message with 'tool_calls'."}}"#,
+            r#"{"error":{"message":"Failed to call a function.","code":"tool_use_failed"}}"#,
+        ] {
+            let provider = openai("k");
+            assert!(!provider.note_native_tools_rejected(&Error::http(400, "https://x", body)));
+            assert_eq!(provider.effective_dialect(), ToolDialect::Openai, "{body}");
+        }
+        for body in [
+            r#"{"error":{"message":"No endpoints found that support tool use."}}"#,
+            r#"{"error":"registry.ollama.ai/library/gemma:latest does not support tools"}"#,
+            r#"{"message":"\"auto\" tool choice requires --enable-auto-tool-choice"}"#,
+        ] {
+            let provider = openai("k");
+            assert!(
+                provider.note_native_tools_rejected(&Error::http(404, "https://x", body)),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn claude_marks_a_prompt_for_caching_only_when_it_will_be_read_again() {
+        let ask = |provider: &ClaudeProvider, messages: &[Value], tools: Option<&[ToolSpec]>| {
+            provider
+                .chat("m", messages, tools, ReasoningEffort::High)
+                .expect("a reply");
+        };
+        let answer = json!({"content": [{"text": "ok"}], "model": "m"});
+        let (_guard, recorder) = install(vec![Ok(answer.clone())]);
+        let provider = claude("k");
+        ask(&provider, &[user("one question")], None);
+        assert_eq!(
+            recorder.payload().get("cache_control"),
+            None,
+            "writing to a cache nobody reads costs more than not caching"
+        );
+        let marked = json!({"type": "ephemeral"});
+        ask(&provider, &[user("hi")], Some(&[cmd_spec()]));
+        assert_eq!(recorder.payload()["cache_control"], marked);
+        ask(
+            &provider,
+            &[
+                user("hi"),
+                json!({"role": "assistant", "content": "a"}),
+                user("b"),
+            ],
+            None,
+        );
+        assert_eq!(recorder.payload()["cache_control"], marked);
+        drop(_guard);
+
+        // A gateway that has never heard of it is not the caller's problem.
+        let (_guard, recorder) = install(vec![
+            Err(Error::http(
+                400,
+                "https://x",
+                "cache_control: Extra inputs are not permitted",
+            )),
+            Ok(answer),
+        ]);
+        provider
+            .chat_with_retries(
+                "m",
+                &[user("hi")],
+                "turn",
+                Some(&[cmd_spec()]),
+                ReasoningEffort::High,
+            )
+            .expect("the marker can go");
+        assert_eq!(recorder.count(), 2);
+        assert_eq!(recorder.payload().get("cache_control"), None);
+        assert!(recorder.payload().get("tools").is_some());
+    }
+
+    #[test]
+    fn claude_is_asked_again_without_the_reasoning_it_will_not_take_back() {
+        let thinking = json!({"type": "thinking", "thinking": "", "signature": "old"});
+        let call = json!({"type": "tool_use", "id": "tu", "name": "cmd", "input": {}});
+        let messages = [
+            user("go"),
+            json!({"role": "assistant", "content": [thinking, call]}),
+            json!({"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "tu", "content": "ok", "is_error": false},
+            ]}),
+        ];
+        let refusal = Error::http(
+            400,
+            "https://x",
+            "messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound \
+             to a different conversation.",
+        );
+        let (_guard, recorder) = install(vec![
+            Err(refusal.clone()),
+            Ok(json!({"content": [{"text": "ok"}], "model": "m"})),
+        ]);
+        claude("k")
+            .chat("m", &messages, Some(&[cmd_spec()]), ReasoningEffort::High)
+            .expect("the turn survives");
+        assert_eq!(recorder.count(), 2);
+        assert_eq!(
+            recorder.payload()["messages"][1]["content"],
+            json!([call]),
+            "the call stays, or its result answers nothing"
+        );
+        drop(_guard);
+
+        // With nothing to strip, the same words are an error like any other.
+        let (_guard, recorder) = install(vec![Err(refusal)]);
+        claude("k")
+            .chat("m", &[user("go")], None, ReasoningEffort::High)
+            .expect_err("there is no second form to try");
+        assert_eq!(recorder.count(), 1);
+    }
+
+    #[test]
+    fn an_answer_sent_in_parts_is_read_without_the_reasoning_beside_it() {
+        let (_guard, _recorder) = install(vec![Ok(json!({"choices": [{"message": {"content": [
+            {"type": "thinking", "thinking": [{"type": "text", "text": "hmm"}]},
+            {"type": "text", "text": "The "},
+            {"type": "text", "text": "answer."},
+        ]}}]}))]);
+        let response = custom("https://x/v1")
+            .chat("m", &[user("hi")], None, ReasoningEffort::High)
+            .expect("a reply");
+        assert_eq!(response.content, "The answer.");
+    }
+
+    /// A transport that streams: each reply is the events it is made of, and a
+    /// `Value::Null` among them is the connection dropping.
+    struct Streamer {
+        payloads: Mutex<Vec<Value>>,
+        replies: Mutex<VecDeque<Result<Vec<Value>>>>,
+    }
+
+    impl HttpTransport for Streamer {
+        fn post_json(&self, _: &str, payload: &Value, _: &Headers, _: u64) -> Result<Value> {
+            self.payloads.lock().unwrap().push(payload.clone());
+            reply("whole", "m", json!({}))
+        }
+
+        fn streams(&self) -> bool {
+            true
+        }
+
+        fn post_events(
+            &self,
+            url: &str,
+            payload: &Value,
+            _: &Headers,
+            _: u64,
+            on_event: http::OnEvent<'_>,
+        ) -> Result<Option<Value>> {
+            self.payloads.lock().unwrap().push(payload.clone());
+            let events = self.replies.lock().unwrap().pop_front().expect("a reply")?;
+            for event in events {
+                if event.is_null() {
+                    return Err(Error::ProviderNetwork {
+                        url: url.to_string(),
+                        cause: "reset".to_string(),
+                    });
+                }
+                on_event(&event.to_string())?;
+            }
+            Ok(None)
+        }
+    }
+
+    fn chunk(text: &str) -> Value {
+        json!({"model": "m", "choices": [{"delta": {"content": text}}]})
+    }
+
+    fn stop() -> Value {
+        json!({"choices": [{"delta": {}, "finish_reason": "stop"}]})
+    }
+
+    /// Ask *provider* once, with or without somebody watching.
+    fn watch(
+        provider: &dyn Provider,
+        replies: Vec<Result<Vec<Value>>>,
+        watched: bool,
+    ) -> (Result<ProviderResponse>, Vec<Value>, Vec<stream::Delta>) {
+        let _guard = take_the_transport();
+        let streamer = Arc::new(Streamer {
+            payloads: Mutex::new(Vec::new()),
+            replies: Mutex::new(replies.into()),
+        });
+        http::set_transport(streamer.clone());
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&heard);
+        let sink: stream::DeltaSink = Arc::new(move |delta| kept.lock().unwrap().push(delta));
+        let response = stream::with_sink(watched.then_some(sink), || {
+            provider.chat_with_retries("m", &[user("hi")], "turn", None, ReasoningEffort::High)
+        });
+        let payloads = streamer.payloads.lock().unwrap().clone();
+        let heard = heard.lock().unwrap().clone();
+        (response, payloads, heard)
+    }
+
+    fn impatient(url: &str) -> CustomProvider {
+        CustomProvider::new(CustomConfig {
+            url: url.to_string(),
+            retries: 1,
+            backoff_sec: 0.0,
+            ..CustomConfig::default()
+        })
+    }
+
+    #[test]
+    fn a_reply_is_streamed_only_while_somebody_is_watching() {
+        let provider = impatient("https://x/v1");
+        let events = || vec![Ok(vec![chunk("Hel"), chunk("lo"), stop()])];
+
+        let (response, payloads, heard) = watch(&provider, events(), true);
+        assert_eq!(response.expect("a reply").content, "Hello");
+        assert_eq!(payloads[0]["stream"], json!(true));
+        assert_eq!(
+            payloads[0]["stream_options"],
+            json!({"include_usage": true})
+        );
+        assert_eq!(
+            heard,
+            [
+                stream::Delta::Text("Hel".into()),
+                stream::Delta::Text("lo".into())
+            ]
+        );
+
+        let (response, payloads, heard) = watch(&provider, events(), false);
+        assert_eq!(response.expect("a reply").content, "whole");
+        assert_eq!(payloads[0]["stream"], json!(false));
+        assert_eq!(payloads[0].get("stream_options"), None);
+        assert!(heard.is_empty());
+    }
+
+    #[test]
+    fn a_stream_that_breaks_off_is_taken_back_and_asked_for_again() {
+        // One connection drops and the other simply ends early. Neither is a
+        // short answer.
+        for broken in [vec![chunk("Hel"), Value::Null], vec![chunk("Hel")]] {
+            let (response, payloads, heard) = watch(
+                &impatient("https://x/v1"),
+                vec![Ok(broken), Ok(vec![chunk("Hello"), stop()])],
+                true,
+            );
+            assert_eq!(response.expect("the second one arrives").content, "Hello");
+            assert_eq!(payloads.len(), 2);
+            assert_eq!(
+                heard,
+                [
+                    stream::Delta::Text("Hel".into()),
+                    stream::Delta::Discard,
+                    stream::Delta::Text("Hello".into()),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn an_endpoint_that_will_not_stream_is_asked_for_the_whole_reply() {
+        let provider = impatient("https://x/v1");
+        let refusal = Err(Error::http(
+            400,
+            "https://x",
+            "stream_options is not supported",
+        ));
+        let (response, payloads, heard) = watch(&provider, vec![refusal], true);
+        assert_eq!(response.expect("a reply").content, "whole");
+        assert_eq!(payloads.len(), 2);
+        assert!(heard.is_empty());
+
+        let (_, payloads, _) = watch(&provider, vec![], true);
+        assert_eq!(payloads.len(), 1, "it is not asked to stream again");
+
+        // A proxy that says "upstream" has said nothing about streaming.
+        let provider = impatient("https://x/v1");
+        let (response, ..) = watch(
+            &provider,
+            vec![Err(Error::http(400, "https://x", "bad upstream request"))],
+            true,
+        );
+        response.expect_err("that one is final");
+        assert!(!provider.base().streaming_disabled.load(Ordering::Relaxed));
     }
 }

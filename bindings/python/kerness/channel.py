@@ -19,15 +19,16 @@ from kerness._core import ConsoleChannel, FileChannel, LogChannel, MultiChannel
 
 
 class Channel(ABC):
-    """Abstract base class for output channels."""
+    """Abstract base class for output channels. ``send`` is all that one has to have."""
 
     @abstractmethod
     def send(self, sender: str, message: str) -> None:
         """Send a message attributed to a sender."""
 
-    @abstractmethod
     def send_system(self, message: str) -> None:
-        """Send a system-level message."""
+        """Send a notice of the framework's. It goes where the messages go, unless a
+        channel has another place for it."""
+        self.send("System", message)
 
     def paths(self) -> list[Path]:
         """Files this channel writes, for the session workspace to confine.

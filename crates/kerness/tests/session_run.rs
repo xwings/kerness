@@ -20,7 +20,7 @@ use kerness::{
 };
 use serde_json::json;
 
-use common::{config, refusal, RecordingChannel, ScriptedProvider};
+use common::{config, refusal, RecordingChannel, ScriptedProvider, ROUTED};
 
 /// A closing reply carrying both the prose and the declared result block.
 const VERDICT: &str = "They converged on write-through.\n\n\
@@ -31,7 +31,7 @@ const VERDICT: &str = "They converged on write-through.\n\n\
 fn debate(provider: Arc<dyn Provider>, channel: Arc<RecordingChannel>) -> Session {
     let mut session = Session::new(SessionConfig {
         channel: Some(channel),
-        ..config("debate", "Should the cache be write-through?", provider)
+        ..config(ROUTED, "Should the cache be write-through?", provider)
     })
     .expect("the debate gameplan loads");
     session
@@ -1073,7 +1073,7 @@ fn a_host_selects_an_agent_and_finishes_without_a_judge_call() {
 
     // The built-in declaration requires an orchestrator even in host mode.
     // A separately constructed roster omits it to exercise that declaration.
-    let mut leaderless = Session::new(config("debate", "required", provider.clone())).unwrap();
+    let mut leaderless = Session::new(config(ROUTED, "required", provider.clone())).unwrap();
     leaderless
         .add_agent(Agent::new("Alice").with_model("model"))
         .unwrap();
@@ -1143,13 +1143,11 @@ fn terminal_failures_cancellation_and_budgets_preserve_committed_work() {
         ("final summary", vec!["END_SESSION".into()]),
     ] {
         for owned in [true, false] {
-            let error = kerness::Error::ProviderHttp {
-                status_code: 403,
-                url: "https://example.test/v1/chat/completions".into(),
-                body:
-                    r#"{"error":{"code":"policy_denied","message":"Request rejected by policy"}}"#
-                        .into(),
-            };
+            let error = kerness::Error::http(
+                403,
+                "https://example.test/v1/chat/completions",
+                r#"{"error":{"code":"policy_denied","message":"Request rejected by policy"}}"#,
+            );
             let provider = Arc::new(Failing {
                 base: ProviderBase::new(0, 0.0, None),
                 calls: AtomicUsize::new(0),
@@ -1228,6 +1226,8 @@ fn terminal_failures_cancellation_and_budgets_preserve_committed_work() {
         }
         let outcome = finish_steps(&mut run);
         assert_eq!(outcome.result.turns_completed, 1);
+        // What stopped it is the outcome's to say, and the loop had no part in it.
+        assert_eq!(outcome.result.end_reason, "", "{cause}");
         assert!(outcome
             .result
             .history
@@ -1680,7 +1680,7 @@ fn zero_rounds_goes_straight_to_the_closing_turn() {
 
     let mut session = Session::new(SessionConfig {
         max_rounds: Some(0),
-        ..config("debate", "Ship it?", provider.clone())
+        ..config(ROUTED, "Ship it?", provider.clone())
     })
     .expect("the debate gameplan loads");
     session
@@ -1724,7 +1724,7 @@ fn the_turn_budget_stops_the_loop() {
 
     let mut session = Session::new(SessionConfig {
         max_turns: Some(3),
-        ..config("debate", "Ship it?", provider)
+        ..config(ROUTED, "Ship it?", provider)
     })
     .expect("the debate gameplan loads");
     session
@@ -1825,7 +1825,7 @@ fn an_agent_provider_overrides_the_session_one() {
         .fallback(&["Write-through, obviously."])
         .shared();
 
-    let mut session = Session::new(config("debate", "Ship it?", session_wide.clone()))
+    let mut session = Session::new(config(ROUTED, "Ship it?", session_wide.clone()))
         .expect("the debate gameplan loads");
     session
         .add_agent(Agent {
@@ -1907,26 +1907,38 @@ fn the_gameplan_body_reaches_the_orchestrator_prompt() {
 }
 
 #[test]
-fn a_run_with_no_provider_names_the_agents_that_needed_one() {
+fn a_run_with_no_provider_names_the_agents_its_models_lead_nowhere_for() {
     let mut session = Session::new(SessionConfig {
-        gameplan: "debate".to_string(),
+        gameplan: ROUTED.to_string(),
         topic: "Ship it?".to_string(),
         ..Default::default()
     })
     .expect("the debate gameplan loads");
-    session
-        .add_agent(Agent::new("Alice").with_model("gpt-4o"))
-        .expect("add agent");
-    session
-        .add_agent(Agent::new("Bob").with_model("gpt-4o"))
-        .expect("add agent");
+    // Never a model that could be reached: with the right key in the
+    // environment, this test would pay for a debate.
+    for (name, model) in [
+        ("Alice", "nobody/one"),
+        ("Bob", "nobody/one"),
+        ("Mod", "nobody/two"),
+    ] {
+        session
+            .add_agent(Agent::new(name).with_model(model))
+            .expect("add agent");
+    }
 
     let message = session
         .run()
         .expect_err("no provider is a refusal")
         .to_string();
-    assert!(message.contains("No provider configured"));
-    assert!(message.contains("Alice") && message.contains("Bob"));
+    // One line per model, however many agents wanted it.
+    assert!(
+        message.contains("- Alice, Bob: The model 'nobody/one' names a provider nobody here knows"),
+        "{message}"
+    );
+    assert!(
+        message.contains("- Mod: The model 'nobody/two'"),
+        "{message}"
+    );
 }
 
 #[test]
@@ -1934,7 +1946,7 @@ fn a_run_with_no_topic_no_participants_or_no_orchestrator_is_refused() {
     let provider = ScriptedProvider::new().fallback(&["END_SESSION"]).shared();
 
     let mut topicless =
-        Session::new(config("debate", "", provider.clone())).expect("the gameplan loads");
+        Session::new(config(ROUTED, "", provider.clone())).expect("the gameplan loads");
     topicless
         .add_agent(Agent::new("Alice").with_model("gpt-4o"))
         .expect("add agent");
@@ -1945,7 +1957,7 @@ fn a_run_with_no_topic_no_participants_or_no_orchestrator_is_refused() {
         .contains("No topic set"));
 
     let mut empty =
-        Session::new(config("debate", "Ship it?", provider.clone())).expect("the gameplan loads");
+        Session::new(config(ROUTED, "Ship it?", provider.clone())).expect("the gameplan loads");
     assert!(empty
         .run()
         .expect_err("an empty roster is a refusal")
@@ -1953,7 +1965,7 @@ fn a_run_with_no_topic_no_participants_or_no_orchestrator_is_refused() {
         .contains("No participant agents added"));
 
     let mut leaderless =
-        Session::new(config("debate", "Ship it?", provider)).expect("the gameplan loads");
+        Session::new(config(ROUTED, "Ship it?", provider)).expect("the gameplan loads");
     leaderless
         .add_agent(Agent::new("Alice").with_model("gpt-4o"))
         .expect("add agent");
@@ -1962,16 +1974,16 @@ fn a_run_with_no_topic_no_participants_or_no_orchestrator_is_refused() {
         .expect("add agent");
     assert!(leaderless
         .run()
-        .expect_err("the loop is orchestrator-driven")
+        .expect_err("a debate says it needs one")
         .to_string()
-        .contains("No orchestrator agent added"));
+        .contains("requires an orchestrator"));
 }
 
 /// A session takes exactly one orchestrator, and says whose seat it is.
 #[test]
 fn a_second_orchestrator_is_refused_by_name() {
     let provider = ScriptedProvider::new().fallback(&["END_SESSION"]).shared();
-    let mut session = Session::new(config("debate", "Ship it?", provider)).expect("gameplan loads");
+    let mut session = Session::new(config(ROUTED, "Ship it?", provider)).expect("gameplan loads");
     session
         .add_agent(
             Agent::new("Mod")
@@ -2004,7 +2016,7 @@ fn a_second_orchestrator_is_refused_by_name() {
 #[test]
 fn a_role_seats_an_agent_by_declaration_and_never_by_prose() {
     let provider = ScriptedProvider::new().fallback(&["END_SESSION"]).shared();
-    let mut session = Session::new(config("debate", "Ship it?", provider)).expect("gameplan loads");
+    let mut session = Session::new(config(ROUTED, "Ship it?", provider)).expect("gameplan loads");
 
     let orchestrator_file = kerness::assets::root().join("roles/orchestrator.md");
     session
@@ -2059,7 +2071,7 @@ fn a_role_seats_an_agent_by_declaration_and_never_by_prose() {
 #[test]
 fn a_missing_role_file_is_refused_where_it_was_named() {
     let provider = ScriptedProvider::new().fallback(&["END_SESSION"]).shared();
-    let mut session = Session::new(config("debate", "Ship it?", provider)).expect("gameplan loads");
+    let mut session = Session::new(config(ROUTED, "Ship it?", provider)).expect("gameplan loads");
 
     let refusal = session.add_agent(
         Agent::new("Alice")
@@ -2098,9 +2110,9 @@ fn a_session_default_fills_every_agent_that_named_nothing() {
 
     let mut session = Session::new(SessionConfig {
         model: Some("house/model".to_string()),
-        reasoning_effort: ReasoningEffort::Low,
+        reasoning_effort: Some(ReasoningEffort::Low),
         ..config(
-            "debate",
+            ROUTED,
             "Should the cache be write-through?",
             provider.clone(),
         )
@@ -2141,7 +2153,7 @@ fn an_agent_on_a_second_provider_must_name_its_own_model() {
 
     let mut session = Session::new(SessionConfig {
         model: Some("house/model".to_string()),
-        ..config("debate", "Ship it?", house)
+        ..config(ROUTED, "Ship it?", house)
     })
     .expect("the gameplan loads");
     session
@@ -2167,7 +2179,7 @@ fn an_agent_on_a_second_provider_must_name_its_own_model() {
 #[test]
 fn a_model_named_nowhere_says_where_to_write_one() {
     let provider = ScriptedProvider::new().fallback(&["END_SESSION"]).shared();
-    let mut session = Session::new(config("debate", "Ship it?", provider)).expect("gameplan loads");
+    let mut session = Session::new(config(ROUTED, "Ship it?", provider)).expect("gameplan loads");
     session.add_agent(Agent::new("Alice")).expect("add agent");
     session.add_agent(Agent::new("Bob")).expect("add agent");
     session

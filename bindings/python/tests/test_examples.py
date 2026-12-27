@@ -1,8 +1,9 @@
 """Tests for the runnable scripts in examples/.
 
-The examples cannot be executed here — they need API keys and network. What
-can be checked is the part that actually rots: every name they reach for must
-still exist on the package, and every gameplan they ship must still load.
+Each of them is run to its end, against a model API on this machine that gives
+everybody the same answer. That covers what a script does on its way. For what it
+only does now and then, every name it reaches for must still exist on the
+package.
 
 This is not hypothetical. A refactor that renames a public method leaves the
 examples syntactically valid and silently wrong; the failure only appears for
@@ -10,6 +11,7 @@ a user with credentials, which is the worst place to discover it.
 """
 
 import ast
+import json
 import os
 from pathlib import Path
 
@@ -144,6 +146,91 @@ class TestPublicSurface:
         assert not broken, f"{_rel(path)} names what no longer exists: {broken}"
 
 
+#: What a script prints when all went well.
+PRINTED = {
+    "chat.py": "> Said.",
+    "discussion_session.py": "--- Still open ---\n- Why?",
+    "function_tools.py": "In short: Grace did.",
+    "host_control.py": "Result: Use write-through caching.",
+    "research_session.py": "- One.\n\n--- research-notes.md ---\n## Session Result",
+    "simple_debate.py": "In short:  It holds.",
+    "structured_output_application.py": '"score": 71',
+    "sub_agent_web_research.py": "The rest.",
+    "telegram_debate.py": "to 42: [moderator] Said.",
+    "texas_holdem_three_players.py": "Winner: Mina",
+}
+
+def _script(name):
+    (path,) = [path for path in _scripts() if os.path.basename(path) == name]
+    return path
+
+
+class TestRunning:
+    @pytest.mark.parametrize("path", _scripts(), ids=_rel)
+    def test_it_does_what_it_is_there_to_show(self, path, model, run_script):
+        name = os.path.basename(path)
+        done = run_script(path, typed="What is this?\nAnd that?\n")
+        assert done.returncode == 0, done.stdout + done.stderr
+        # A script that is new belongs in PRINTED.
+        assert PRINTED[name] in done.stdout, done.stderr
+        if name == "chat.py":
+            assert "What is this?" in json.dumps(model.requests[1][1]["messages"])
+        if name == "simple_debate.py":
+            to = {(path, request["model"]) for path, request in model.requests}
+            assert to == {
+                ("/v1/chat/completions", "gpt-5.2"), ("/v1/messages", "claude-opus-5-6"),
+            }
+
+    def test_a_model_can_ask_the_database_and_not_change_it(self, model, run_script):
+        model.steps = [
+            ("tables", {}),
+            ("query", {"sql": "SELECT name FROM customers WHERE id = 2"}),
+            ("query", {"sql": "DROP TABLE orders"}),
+            ("query", {"sql": "PRAGMA query_only = 0"}),
+            ("query", {"sql": "SELECT count(*) AS orders FROM orders"}),
+        ]
+        done = run_script(_script("function_tools.py"))
+        assert done.returncode == 0, done.stderr
+        results = [
+            message["content"]
+            for message in model.requests[-1][1]["messages"]
+            if message["role"] == "tool"
+        ]
+        assert "CREATE TABLE customers" in results[0]
+        assert json.loads(results[1]) == [{"name": "Grace"}]
+        assert "not authorized" in results[2] and "not authorized" in results[3]
+        assert json.loads(results[4]) == [{"orders": 5}]
+
+    def test_nobody_at_the_table_sees_the_cards_of_another(self, model, run_script):
+        fold = "I fold."
+        model.steps = [
+            ("new_hand", {}), "@Leo, it is on you.",
+            ("my_cards", {}), fold,
+            "@Mina, it is on you.", ("my_cards", {}), fold,
+            "END_SESSION",
+        ]
+        done = run_script(_script("texas_holdem_three_players.py"))
+        assert done.returncode == 0, done.stderr
+
+        def seen(request):
+            return [
+                json.loads(message["content"])["yours"]
+                for message in request["messages"]
+                if message["role"] == "tool" and "yours" in message["content"]
+            ]
+
+        hands = [seen(request) for _, request in model.requests]
+        (leo,), (mina,) = [hand for hand in hands if hand]
+        assert len(set(leo + mina)) == 4, "and they are dealt from one deck"
+        offered = [
+            sorted(tool["function"]["name"] for tool in request.get("tools", []))
+            for _, request in model.requests
+        ]
+        assert offered[0] == ["new_hand", "next_cards", "showdown"]
+        assert offered[2] == ["my_cards"]
+        assert leo[0] not in done.stdout
+
+
 class TestExampleGameplans:
     def test_every_shipped_gameplan_loads_under_the_current_schema(self):
         """A gameplan whose contract the current schema rejects raises, not
@@ -152,7 +239,7 @@ class TestExampleGameplans:
             os.path.join(root, f)
             for root, _dirs, files in os.walk(EXAMPLES)
             for f in files
-            if f.endswith(".md") and "gameplan" in root
+            if f.endswith(".md")
         )
         assert found, "no example gameplans found at all"
 

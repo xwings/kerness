@@ -166,9 +166,10 @@ class TestRenderingResults:
             rendered = render_tool_result(dialect, ToolCall("cmd", {}, id="c1"), result)
             assert "[ToolError] denied" in rendered["content"]
 
-    def test_text_rendering_is_unchanged_from_before_native_calling(self):
-        """This shape is frozen; the session suite asserts against it."""
+    def test_a_text_result_is_said_to_the_model_and_not_by_it(self):
+        """As the assistant's own message, a command's output would be something
+        the model finds itself having said."""
         result = ToolResult(name="cmd", content="file.txt")
         assert render_tool_result(
             ToolDialect.TEXT, ToolCall("cmd", {}), result
-        ) == {"role": "assistant", "content": "[Tool:cmd] file.txt"}
+        ) == {"role": "user", "content": "[Tool:cmd] file.txt"}

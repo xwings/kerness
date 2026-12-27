@@ -7,15 +7,13 @@ from unittest.mock import patch
 import pytest
 from pydantic import BaseModel
 
-from kerness.exceptions import ProviderError, ProviderHTTPError
+from kerness.exceptions import ProviderError, ProviderHTTPError, ProviderRefusedError
 from kerness.provider import (
     CLAUDE_BASE_URL,
     DEFAULT_BACKOFF_SEC,
     DEFAULT_CLAUDE_MAX_TOKENS,
     DEFAULT_REQUEST_TIMEOUT_SEC,
     DEFAULT_RETRIES,
-    DEFAULT_TEMPERATURE,
-    DEFAULT_TOP_P,
     OPENAI_BASE_URL,
     OPENROUTER_BASE_URL,
     ClaudeOAuthProvider,
@@ -400,6 +398,25 @@ class TestChatWithRetries:
         )
         assert mock_post.call_count == 3
 
+    @patch("kerness.provider.http_post_json")
+    def test_a_failure_that_would_repeat_itself_is_reported_at_once(self, mock_post):
+        """The backoff is long enough that a test which waited would hang."""
+        mock_post.side_effect = ProviderHTTPError(401, "https://x", "invalid api key")
+        provider = OpenAIProvider(api_key="bad", retries=2, backoff_sec=60)
+        with pytest.raises(ProviderHTTPError):
+            provider.chat_with_retries("m", [], purpose="test")
+        assert mock_post.call_count == 1
+
+    @patch("kerness.provider.http_post_json")
+    def test_the_wait_a_service_asked_for_survives_the_boundary(self, mock_post):
+        """It crosses twice: raised in Python, read in Rust, raised again."""
+        mock_post.side_effect = ProviderHTTPError(429, "https://x", "slow down", retry_after=0)
+        provider = OpenAIProvider(api_key="k", retries=0, backoff_sec=0)
+        with pytest.raises(ProviderHTTPError) as caught:
+            provider.chat_with_retries("m", [], purpose="test")
+        assert caught.value.retry_after == 0
+        assert ProviderHTTPError(429, "https://x").retry_after is None
+
 
 class TestCustomProvider:
     @patch("kerness.provider.http_post_json")
@@ -502,7 +519,8 @@ class TestAnUnreadableEnvelope:
                     "stop_reason": "refusal"}, "refusal"),
     ])
     @patch("kerness.provider.http_post_json")
-    def test_rejection_details_survive_parsing_and_retries(self, mock_post, backend, body, reason):
+    def test_a_refusal_is_reported_once_with_its_details(self, mock_post, backend, body, reason):
+        """Asking again buys the same answer at the same price."""
         providers = {
             "openai": OpenAIProvider(api_key="k", output_type=StructuredAnswer, retries=1, backoff_sec=0),
             "openrouter": OpenRouterProvider(api_key="k", retries=1, backoff_sec=0),
@@ -510,9 +528,10 @@ class TestAnUnreadableEnvelope:
             "claude": ClaudeProvider(api_key="k", retries=1, backoff_sec=0),
         }
         mock_post.return_value = body
-        with pytest.raises(ProviderError, match=f"Provider response from m indicates {reason}") as caught:
+        with pytest.raises(ProviderRefusedError, match=f"Provider response from m indicates {reason}") as caught:
             providers[backend].chat_with_retries("m", [], purpose="test")
         assert repr(body) in str(caught.value)
+        assert mock_post.call_count == 1
 
 
 CMD_SPEC = ToolSpec(
@@ -886,12 +905,10 @@ class TestSharedDefaults:
     """
 
     def test_the_constants_carry_the_frameworks_values(self):
-        assert DEFAULT_REQUEST_TIMEOUT_SEC == 60
+        assert DEFAULT_REQUEST_TIMEOUT_SEC == 600
         assert DEFAULT_RETRIES == 2
         assert DEFAULT_BACKOFF_SEC == 2.0
-        assert DEFAULT_TEMPERATURE == 1.0
-        assert DEFAULT_TOP_P == 1.0
-        assert DEFAULT_CLAUDE_MAX_TOKENS == 4096
+        assert DEFAULT_CLAUDE_MAX_TOKENS == 32_000
         assert OPENAI_BASE_URL == "https://api.openai.com/v1"
         assert OPENROUTER_BASE_URL == "https://openrouter.ai/api/v1"
         assert CLAUDE_BASE_URL == "https://api.anthropic.com/v1"
@@ -910,7 +927,17 @@ class TestSharedDefaults:
         assert signature["timeout_sec"].default == DEFAULT_REQUEST_TIMEOUT_SEC
         assert signature["retries"].default == DEFAULT_RETRIES
         assert signature["backoff_sec"].default == DEFAULT_BACKOFF_SEC
-        assert signature["temperature"].default == DEFAULT_TEMPERATURE
+
+    @pytest.mark.parametrize("cls", [OpenAIProvider, OpenRouterProvider, ClaudeProvider])
+    @patch("kerness.provider.http_post_json")
+    def test_a_sampling_setting_is_sent_only_when_somebody_chose_it(self, mock_post, cls):
+        """Current Claude and OpenAI reasoning models answer one with a 400,
+        whatever its value, so a default would break the class for all of them."""
+        mock_post.return_value = {"content": [{"text": "ok"}], **_reply("ok", model="m")}
+        cls(api_key="k").chat("m", [])
+        assert not {"temperature", "top_p"} & set(mock_post.call_args[0][1])
+        cls(api_key="k", temperature=0.3).chat("m", [])
+        assert mock_post.call_args[0][1]["temperature"] == 0.3
 
     def test_the_two_defaults_only_one_family_takes(self):
         """``top_p`` is chat-completions only, and the reply ceiling is a
@@ -918,7 +945,7 @@ class TestSharedDefaults:
         is no "unset" to send, while OpenAI omits it and lets the model decide.
         """
         openai = inspect.signature(OpenAIProvider.__init__).parameters
-        assert openai["top_p"].default == DEFAULT_TOP_P
+        assert openai["top_p"].default is None
         assert openai["max_tokens"].default is None
 
         claude = inspect.signature(ClaudeProvider.__init__).parameters

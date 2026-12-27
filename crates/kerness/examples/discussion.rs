@@ -1,78 +1,50 @@
-//! An open discussion: three participants, one facilitator, one skill.
+//! People of your own in a harness that somebody else wrote.
 //!
-//! The `discussion` gameplan has no adversarial structure — the orchestrator
-//! decides who speaks and when it has heard enough. What the framework supplies
-//! is the same either way; only the Markdown changes.
+//! `discussion` brings three participants and a moderator. Adding anybody leaves
+//! the rest of the cast to the program, so this one seats a round of its own and
+//! keeps the flow: everybody opens alone, the moderator leads through the
+//! middle, and everybody says what changed their mind.
 //!
 //! ```sh
-//! OPENROUTER_API_KEY=sk-... cargo run -p kerness --example discussion
+//! export KERNESS_MODEL=anthropic/claude-opus-5-6 ANTHROPIC_API_KEY=sk-ant-...
+//! cargo run -p kerness --example discussion
 //! ```
 
-use std::sync::Arc;
-
 use kerness::agent::Agent;
-use kerness::channel::ConsoleChannel;
 use kerness::error::Result;
-use kerness::provider::{OpenRouterConfig, OpenRouterProvider};
 use kerness::session::{Session, SessionConfig};
+use serde_json::Value;
 
 fn main() -> Result<()> {
-    let api_key = std::env::var("OPENROUTER_API_KEY").unwrap_or_default();
-    if api_key.is_empty() {
-        eprintln!("Set OPENROUTER_API_KEY first.");
-        std::process::exit(1);
-    }
-
-    let provider = Arc::new(OpenRouterProvider::new(OpenRouterConfig {
-        api_key,
-        ..Default::default()
-    }));
-
     let mut session = Session::new(SessionConfig {
         gameplan: "discussion".to_string(),
         topic: "What makes a good programming language?".to_string(),
-        provider: Some(provider),
-        channel: Some(Arc::new(ConsoleChannel::default())),
         ..Default::default()
     })?;
 
-    for (name, model, persona) in [
-        (
-            "Alice",
-            "openai/gpt-4o",
-            "Systems programmer who values performance",
-        ),
-        (
-            "Bob",
-            "anthropic/claude-sonnet-4",
-            "Web developer who values developer experience",
-        ),
-        (
-            "Carol",
-            "openai/gpt-4o",
-            "Academic who studies programming language theory",
-        ),
+    for (name, persona) in [
+        ("Alice", "Systems programmer who values performance"),
+        ("Bob", "Web developer who values getting things done"),
+        ("Carol", "Academic who studies the theory of languages"),
     ] {
         session.add_agent(Agent {
             persona: Some(persona.to_string()),
-            ..Agent::new(name).with_model(model)
+            ..Agent::new(name)
         })?;
     }
-    session.add_agent(
-        Agent::new("Facilitator")
-            .with_model("openai/gpt-4o")
-            .with_role("orchestrator"),
-    )?;
+    session.add_agent(Agent::new("Facilitator").with_role("orchestrator"))?;
 
-    // The prompt carries one line per skill — the name and the description. The
-    // body only arrives if an agent calls the `Skill` tool for it.
-    session.add_skill("summarize")?;
+    // The prompt has one line for a skill, its name and what it is for. Whoever
+    // needs it loads the rest.
+    session.add_skill("challenge")?;
 
     let result = session.run()?;
 
-    println!("\n--- Result ---");
-    println!("Rounds:  {}", result.rounds_run);
-    println!("Ended on: {}", result.end_reason);
-    println!("Summary:  {}", result.summary());
+    // What the harness declares under `result:` arrives by name and type.
+    println!("\n--- Still open ---");
+    let open = result.fields["open_questions"].as_array();
+    for question in open.into_iter().flatten().filter_map(Value::as_str) {
+        println!("- {question}");
+    }
     Ok(())
 }

@@ -71,6 +71,16 @@ class AccessPolicy:
     #: :attr:`allowed_files`.
     allowed_dirs: list[str | Path] = field(default_factory=list)
 
+    #: Files and directories agents may create, change and overwrite. Empty is
+    #: the default, and it means every file is read-only. An entry is relative
+    #: to :attr:`workspace`, so ``"."`` opens the whole of it and ``"src"`` one
+    #: directory; an absolute entry may lie outside, and can then be read as
+    #: well. ``.git`` directories and the session's own files stay read-only
+    #: whatever is listed, and an agent with a workspace of its own writes only
+    #: inside it. This governs the file tools: a permitted command writes
+    #: wherever the operating system lets it.
+    allowed_writes: list[str | Path] = field(default_factory=list)
+
     #: Hosts a command may name, as anchored globs over the hostname —
     #: ``"example.com"`` exactly, ``"*.example.com"`` for its subdomains but not
     #: itself, ``"*"`` for any. This *narrows*, and it is the one allow-list here

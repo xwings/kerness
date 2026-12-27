@@ -1,39 +1,34 @@
 #!/usr/bin/env python3
-"""Open discussion example — orchestrator-driven flow."""
+"""People of your own in a harness that somebody else wrote.
 
-import os
-import sys
+`discussion` brings three participants and a moderator. Adding anybody leaves
+the rest of the cast to the program, so this one seats a round of its own and
+keeps the flow: everybody opens alone, the moderator leads through the middle,
+and everybody says what changed their mind.
+
+    export KERNESS_MODEL=anthropic/claude-opus-5-6 ANTHROPIC_API_KEY=sk-ant-...
+    python discussion_session.py
+"""
 
 import kerness
 
 
 def main() -> None:
-    api_key = os.environ.get("OPENROUTER_API_KEY", "")
-    if not api_key:
-        print("Set OPENROUTER_API_KEY environment variable first.")
-        sys.exit(1)
-
-    session = kerness.Session(
-        gameplan="discussion",
-        topic="What makes a good programming language?",
-        provider=kerness.OpenRouterProvider(api_key=api_key),
-        channel=kerness.ConsoleChannel(),
-    )
-
-    session.add_agent("Alice", model="openai/gpt-4o", persona="Systems programmer who values performance")
-    session.add_agent("Bob", model="anthropic/claude-sonnet-4", persona="Web developer who values developer experience")
-    session.add_agent("Carol", model="openai/gpt-4o", persona="Academic who studies programming language theory")
-    session.add_agent("Facilitator", model="openai/gpt-4o", role="orchestrator")
-
-    session.add_skill("summarize")
+    session = kerness.Session("discussion", "What makes a good programming language?")
+    session.add_agent("Alice", persona="Systems programmer who values performance")
+    session.add_agent("Bob", persona="Web developer who values getting things done")
+    session.add_agent("Carol", persona="Academic who studies the theory of languages")
+    session.add_agent("Facilitator", role="orchestrator")
+    # The prompt has one line for a skill, its name and what it is for. Whoever
+    # needs it loads the rest.
+    session.add_skill("challenge")
 
     result = session.run()
 
-    print("\n--- Result ---")
-    print(f"Topic: {result.topic}")
-    print(f"Turns: {result.turns_completed}")
-    if result.summary:
-        print(f"Summary: {result.summary}")
+    # What the harness declares under `result:` arrives by name and type.
+    print("\n--- Still open ---")
+    for question in result.fields["open_questions"] or []:
+        print("-", question)
 
 
 if __name__ == "__main__":

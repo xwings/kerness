@@ -1,164 +1,75 @@
 #!/usr/bin/env python3
-"""Session + gameplan bidding workflow with structured output."""
+"""A committee that weighs a bid, and hands its decision over as an object.
 
-from __future__ import annotations
+What a harness declares under `result:` comes back by name and type, from any
+model, and is held against the declaration first. From there it is one step into
+a model of the program, which adds the limits that only it knows.
 
-import os
-import sys
+    pip install 'kerness[structured]'
+    export KERNESS_MODEL=anthropic/claude-opus-5-6 ANTHROPIC_API_KEY=sk-ant-...
+    python structured_output_application.py
+"""
 
 from pydantic import BaseModel, Field
 
 import kerness
 
+COMMITTEE = """---
+name: bid-review
+team:
+  procurement: Weigh the commercial terms and the risk of a late delivery.
+  architect: Judge what it takes to build, to integrate and to live with.
+  finance: Judge whether the price is real, and what it does to the budget.
+  chair: Decide, on nothing but what the others have shown.
+loop:
+  phases:
+    - name: assess
+      parallel: true
+      agents: [procurement, architect, finance]
+      instruction: Assess the bid from your side, with the reasons that carry it.
+    - name: answer
+      parallel: true
+      agents: [procurement, architect, finance]
+      instruction: Say where another assessment changes yours, and where it does not.
+    - name: decide
+      agents: [chair]
+result:
+  pass_gate: {type: bool, description: Whether the bid enters the final round.}
+  score: {type: int, description: From 0 to 100.}
+  recommended_bid_cny: {type: int, description: The price to offer in return.}
+  key_risks: {type: list, description: 'What can go wrong, the worst first.'}
+  rationale: {type: str, description: The decision in two or three sentences.}
+---
+
+This is about one bid. Hold on to what it says, and name what it leaves out.
+"""
+
+BID = """\
+Project: Customer support ticket routing
+Vendor: Northstar Software
+
+Requirements: live in 2 months, on-prem, integrated with the CRM we have, at most
+CNY 450,000 a year, an answer within 4 hours when it is down.
+
+Proposal: CNY 520,000, live in 6 weeks, on-prem. The CRM takes about 3 weeks of
+work on top. An answer within 8 hours when it is down. Two similar projects
+delivered."""
+
 
 class BidDecision(BaseModel):
-    vendor_name: str
-    project_name: str
-    pass_gate: bool = Field(description="Whether this vendor should enter final round")
-    score: int = Field(description="0-100 overall bid score")
-    recommended_bid_cny: int = Field(description="Recommended bid price in CNY")
+    pass_gate: bool
+    score: int = Field(ge=0, le=100)
+    recommended_bid_cny: int = Field(gt=0)
     key_risks: list[str]
     rationale: str
 
 
-def build_structured_provider(api_key: str) -> kerness.OpenAIProvider:
-    return kerness.OpenAIProvider(
-        api_key=api_key,
-        output_type=BidDecision,
-        strict_json_schema=True,
-        output_schema_name="bid_decision",
-    )
-
-
-def run_bid_review_session(
-    *,
-    api_key: str,
-    model: str,
-    vendor_name: str,
-    project_name: str,
-    requirements: str,
-    vendor_proposal: str,
-) -> kerness.SessionResult:
-    """Run a multi-agent review session using the built-in discussion gameplan."""
-    session = kerness.Session(
-        gameplan="discussion",
-        topic=(
-            f"Project: {project_name}\n"
-            f"Vendor: {vendor_name}\n\n"
-            f"Requirements:\n{requirements}\n\n"
-            f"Vendor proposal:\n{vendor_proposal}"
-        ),
-        provider=kerness.OpenAIProvider(api_key=api_key),
-        channel=kerness.ConsoleChannel(),
-        max_turns=12,
-    )
-
-    session.add_agent(
-        name="Procurement Lead",
-        model=model,
-        persona="Procurement manager focused on commercial terms and delivery risk.",
-    )
-    session.add_agent(
-        name="Technical Architect",
-        model=model,
-        persona="Senior architect focused on feasibility, integration, and maintainability.",
-    )
-    session.add_agent(
-        name="Finance Analyst",
-        model=model,
-        persona="Finance analyst focused on cost realism and budget compliance.",
-    )
-    session.add_agent(
-        name="Bid Committee Chair",
-        model=model,
-        role="orchestrator",
-        persona="Neutral facilitator who drives evidence-based conclusions.",
-    )
-
-    session.add_skill("summarize")
-    session.add_skill("fact_check")
-
-    return session.run()
-
-
-def build_structured_decision(
-    *,
-    api_key: str,
-    model: str,
-    vendor_name: str,
-    project_name: str,
-    requirements: str,
-    vendor_proposal: str,
-) -> BidDecision:
-    """Convert session findings into a strict structured decision."""
-    session_result = run_bid_review_session(
-        api_key=api_key,
-        model=model,
-        vendor_name=vendor_name,
-        project_name=project_name,
-        requirements=requirements,
-        vendor_proposal=vendor_proposal,
-    )
-
-    provider = build_structured_provider(api_key)
-    messages = [
-        {
-            "role": "system",
-            "content": (
-                "You are a procurement evaluation assistant. "
-                "Use the committee session summary to produce the final decision. "
-                "Return strict JSON that matches the schema."
-            ),
-        },
-        {
-            "role": "user",
-            "content": (
-                f"Project: {project_name}\n"
-                f"Vendor: {vendor_name}\n\n"
-                f"Requirements:\n{requirements}\n\n"
-                f"Vendor proposal:\n{vendor_proposal}\n\n"
-                f"Session summary:\n{session_result.summary}\n\n"
-                "Give: pass_gate, score, recommended_bid_cny, key_risks, rationale."
-            ),
-        },
-    ]
-
-    response = provider.chat(model, messages)
-    result = response.structured
-
-    if result is None:
-        raise RuntimeError("No structured output returned.")
-
-    return result
-
-
 def main() -> None:
-    api_key = os.environ.get("OPENAI_API_KEY", "")
-    if not api_key:
-        print("Set OPENAI_API_KEY environment variable first.")
-        sys.exit(1)
+    result = kerness.run(COMMITTEE, BID)
+    decision = BidDecision.model_validate(result.fields)
 
-    result = build_structured_decision(
-        api_key=api_key,
-        model="gpt-4o",
-        vendor_name="Northstar Software",
-        project_name="Customer Support Ticket Routing System",
-        requirements=(
-            "1) MVP must go live in 2 months; 2) Must support on-prem deployment; "
-            "3) Must integrate with the existing CRM; "
-            "4) Annual budget must not exceed CNY 450,000; "
-            "5) Critical incidents require response within 4 hours."
-        ),
-        vendor_proposal=(
-            "Quoted CNY 520,000, promises MVP in 6 weeks, and supports on-prem deployment. "
-            "CRM integration needs about 3 extra weeks of custom work. "
-            "SLA response time is 8 hours for critical incidents. "
-            "Vendor has delivered 2 similar projects before."
-        ),
-    )
-
-    print("Structured result:")
-    print(result.model_dump_json(indent=2))
+    print("\n--- Decision ---")
+    print(decision.model_dump_json(indent=2))
 
 
 if __name__ == "__main__":

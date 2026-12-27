@@ -16,6 +16,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PySet};
 
 use crate::errors::Raise;
+use crate::interrupt::Noticed;
 use crate::types::{path_to_py, PySkillConfig, PyToolSpec};
 
 /// Wrap a Python callable as the grant hook, or `None` to disable the grant.
@@ -32,7 +33,8 @@ fn bind_grant(object: Option<&Bound<'_, PyAny>>) -> Option<GrantPaths> {
                 .collect::<PyResult<_>>()?;
             object.bind(py).call1((listed,))?;
             Ok(())
-        });
+        })
+        .noticed();
     }))
 }
 

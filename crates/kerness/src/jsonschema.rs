@@ -2,8 +2,8 @@
 //!
 //! Two jobs that look related and are not. [`ensure_strict`] rewrites a schema
 //! so a provider's strict mode will accept it. [`validate_arguments`] checks
-//! what a model actually sent. The second is deliberately shallow: it catches
-//! the mistakes models make, and is not a conforming JSON Schema validator.
+//! what a model actually sent. The second catches the mistakes models make, and
+//! is not a conforming JSON Schema validator.
 
 use serde_json::{Map, Value};
 
@@ -175,65 +175,206 @@ fn render_path(path: &[String]) -> String {
 
 /// Validate tool-call *arguments* against a `parameters` schema.
 ///
-/// Checks required keys, unexpected keys when `additionalProperties` is
-/// `false`, top-level property types, and `enum` membership. Returns
-/// human-readable messages, empty when valid — the dispatcher hands these
-/// straight back to the model, so they read as instructions rather than as
-/// validator output.
+/// Checks what is required, what is not expected where `additionalProperties`
+/// is `false`, types, and `enum` membership, in lists and objects within the
+/// arguments as well. Returns human-readable messages, empty when valid: the
+/// dispatcher hands these straight back to the model, so they read as
+/// instructions rather than as validator output.
+///
+/// A keyword it does not know is one it says nothing about. The tool has the
+/// last word, and refusing what it would have taken is the worse mistake.
 pub fn validate_arguments(schema: &Value, arguments: &Map<String, Value>) -> Vec<String> {
     let mut errors = Vec::new();
-    let Some(schema) = schema.as_object() else {
-        return errors;
+    let mut check = Check {
+        root: schema,
+        left: MAX_CHECKS,
+        errors: &mut errors,
     };
+    check.members(schema, arguments, None, 0);
+    errors
+}
 
-    let empty = Map::new();
-    let properties = match schema.get("properties") {
-        Some(Value::Object(map)) => map,
-        _ => &empty,
-    };
+/// Values that are looked at for one call. A schema can come from a server
+/// somebody else runs, and refer to itself in ways that never come to an end.
+const MAX_CHECKS: usize = 20_000;
+/// How far down it goes, for the same reason.
+const MAX_DEPTH: usize = 64;
+/// Mistakes that are pointed out at a time. A list of a thousand wrong items is
+/// one mistake, and a few of them are enough to see it.
+const MAX_ERRORS: usize = 10;
 
-    if let Some(Value::Array(required)) = schema.get("required") {
-        for key in required {
-            if let Value::String(key) = key {
-                if !arguments.contains_key(key) {
-                    errors.push(format!("missing required argument '{key}'"));
-                }
-            }
-        }
-    }
+struct Check<'a> {
+    /// What a `$ref` is looked up in.
+    root: &'a Value,
+    left: usize,
+    errors: &'a mut Vec<String>,
+}
 
-    if schema.get("additionalProperties") == Some(&Value::Bool(false)) {
-        for key in arguments.keys() {
-            if !properties.contains_key(key) {
-                errors.push(format!("unexpected argument '{key}'"));
-            }
-        }
-    }
-
-    for (key, value) in arguments {
-        let Some(Value::Object(property)) = properties.get(key) else {
-            continue;
+impl Check<'_> {
+    /// Check the members of an object that is called *name*, or of the arguments
+    /// themselves.
+    fn members(
+        &mut self,
+        schema: &Value,
+        object: &Map<String, Value>,
+        name: Option<&str>,
+        depth: usize,
+    ) {
+        let called = |key: &str| match name {
+            Some(name) => format!("{name}.{key}"),
+            None => key.to_string(),
         };
-        if let Some(Value::String(expected)) = property.get("type") {
-            if !type_matches(value, expected) {
-                errors.push(format!(
-                    "argument '{key}' must be {expected}, got {}",
-                    type_name(value)
-                ));
+        for key in schema["required"].as_array().into_iter().flatten() {
+            if let Some(key) = key.as_str().filter(|key| !object.contains_key(*key)) {
+                let missing = format!("missing required argument '{}'", called(key));
+                self.errors.push(missing);
             }
         }
-        if let Some(Value::Array(choices)) = property.get("enum") {
-            if !choices.is_empty() && !choices.iter().any(|choice| equal(choice, value)) {
-                errors.push(format!(
-                    "argument '{key}' must be one of {}, got {}",
-                    py_repr(&Value::Array(choices.clone())),
+        let others = &schema["additionalProperties"];
+        for (key, value) in object {
+            if let Some(property) = schema["properties"].get(key) {
+                self.value(property, value, &called(key), depth + 1);
+            } else if schema.get("patternProperties").is_some() {
+                continue;
+            } else if others == &Value::Bool(false) {
+                let unexpected = format!("unexpected argument '{}'", called(key));
+                self.errors.push(unexpected);
+            } else {
+                self.value(others, value, &called(key), depth + 1);
+            }
+        }
+    }
+
+    fn value(&mut self, schema: &Value, value: &Value, name: &str, depth: usize) {
+        if depth > MAX_DEPTH || self.left == 0 || self.errors.len() >= MAX_ERRORS {
+            return;
+        }
+        self.left -= 1;
+        let root = self.root;
+        if let Some(target) = target(root, schema) {
+            self.value(target, value, name, depth + 1);
+        }
+        let types = types(schema);
+        if !types.is_empty() && !types.iter().any(|expected| type_matches(value, expected)) {
+            self.errors.push(format!(
+                "argument '{name}' must be {}, got {}",
+                types.join(" or "),
+                type_name(value)
+            ));
+            // Whatever else is wrong with it follows from that.
+            return;
+        }
+        if let Some(only) = schema.get("const").filter(|only| !equal(only, value)) {
+            self.errors.push(format!(
+                "argument '{name}' must be {}, got {}",
+                py_repr(only),
+                py_repr(value)
+            ));
+        }
+        if let Some(choices) = schema["enum"].as_array().filter(|list| !list.is_empty()) {
+            if !choices.iter().any(|choice| equal(choice, value)) {
+                self.errors.push(format!(
+                    "argument '{name}' must be one of {}, got {}",
+                    py_repr(&schema["enum"]),
                     py_repr(value)
                 ));
             }
         }
+        for part in schema["allOf"].as_array().into_iter().flatten() {
+            self.value(part, value, name, depth + 1);
+        }
+        for either in ["anyOf", "oneOf"] {
+            if let Some(kinds) = schema[either].as_array().filter(|list| !list.is_empty()) {
+                self.either(kinds, value, name, depth + 1);
+            }
+        }
+        match value {
+            Value::Object(object) => self.members(schema, object, Some(name), depth),
+            Value::Array(items) => {
+                let first = schema["prefixItems"].as_array();
+                let first = first.map_or(&[][..], Vec::as_slice);
+                let length = items.len() as u64;
+                let least = schema["minItems"].as_u64().unwrap_or(0);
+                let most = schema["maxItems"].as_u64().unwrap_or(u64::MAX);
+                if !(least..=most).contains(&length) {
+                    let wanted = match (least, most) {
+                        (least, most) if least == most => format!("{least}"),
+                        (least, _) if length < least => format!("at least {least}"),
+                        (_, most) => format!("at most {most}"),
+                    };
+                    self.errors.push(format!(
+                        "argument '{name}' must have {wanted} items, got {length}"
+                    ));
+                }
+                for (index, item) in items.iter().enumerate() {
+                    let schema = first.get(index).unwrap_or(&schema["items"]);
+                    self.value(schema, item, &format!("{name}[{index}]"), depth + 1);
+                }
+            }
+            _ => {}
+        }
     }
 
-    errors
+    /// Check a value that may be any of *kinds*. When it is none of them, what
+    /// is wrong with it is said for the one it comes closest to.
+    fn either(&mut self, kinds: &[Value], value: &Value, name: &str, depth: usize) {
+        let mut closest: Option<Vec<String>> = None;
+        for kind in kinds {
+            let mut errors = Vec::new();
+            let mut check = Check {
+                root: self.root,
+                left: self.left,
+                errors: &mut errors,
+            };
+            check.value(kind, value, name, depth);
+            self.left = check.left;
+            if errors.is_empty() {
+                return;
+            }
+            let types = types(target(self.root, kind).unwrap_or(kind));
+            let meant = types.iter().any(|expected| type_matches(value, expected));
+            let known = closest.as_ref().map_or(usize::MAX, Vec::len);
+            if meant && errors.len() < known {
+                closest = Some(errors);
+            }
+        }
+        let wanted = || {
+            let mut wanted = Vec::new();
+            for kind in kinds {
+                let kind = target(self.root, kind).unwrap_or(kind);
+                match types(kind).as_slice() {
+                    [] => return None,
+                    types => wanted.extend(types.iter().map(|name| name.to_string())),
+                }
+            }
+            wanted.dedup();
+            Some(wanted.join(" or "))
+        };
+        let errors = closest.unwrap_or_else(|| {
+            vec![match wanted() {
+                Some(wanted) => {
+                    let got = type_name(value);
+                    format!("argument '{name}' must be {wanted}, got {got}")
+                }
+                None => format!("argument '{name}' is none of the kinds it can be"),
+            }]
+        });
+        self.errors.extend(errors);
+    }
+}
+
+/// What *schema* refers to, where that is within the same document.
+fn target<'a>(root: &'a Value, schema: &Value) -> Option<&'a Value> {
+    root.pointer(schema["$ref"].as_str()?.strip_prefix('#')?)
+}
+
+/// The types *schema* names, of which there can be several.
+fn types(schema: &Value) -> Vec<&str> {
+    match &schema["type"] {
+        Value::String(name) => vec![name],
+        Value::Array(names) => names.iter().filter_map(Value::as_str).collect(),
+        _ => Vec::new(),
+    }
 }
 
 fn type_matches(value: &Value, expected: &str) -> bool {
@@ -336,6 +477,175 @@ mod tests {
         assert_eq!(
             validate_arguments(&schema, &args(json!({"mode": "medium"}))),
             vec!["argument 'mode' must be one of ['fast', 'slow'], got 'medium'".to_string()]
+        );
+    }
+
+    #[test]
+    fn what_is_inside_of_an_argument_is_checked_as_well() {
+        let schema = json!({
+            "$defs": {"Point": {
+                "type": "object",
+                "properties": {"x": {"type": "number"}, "tag": {"enum": ["a", "b"]}},
+                "required": ["x"],
+                "additionalProperties": false,
+            }},
+            "properties": {
+                "points": {"type": "array", "items": {"$ref": "#/$defs/Point"}, "maxItems": 3},
+                "pair": {
+                    "type": "array",
+                    "prefixItems": [{"type": "string"}, {"type": "integer"}],
+                    "minItems": 2,
+                    "maxItems": 2,
+                },
+                "counts": {"type": "object", "additionalProperties": {"type": "integer"}},
+                "note": {"type": ["string", "null"]},
+                "where": {"anyOf": [{"$ref": "#/$defs/Point"}, {"type": "string"}]},
+                "both": {"allOf": [{"type": "string"}, {"enum": ["yes", "no"]}]},
+                "pet": {"oneOf": [
+                    {"type": "object", "required": ["kind", "lives"], "properties": {
+                        "kind": {"const": "cat"}, "lives": {"type": "integer"},
+                    }},
+                    {"type": "object", "required": ["kind", "barks"], "properties": {
+                        "kind": {"const": "dog"}, "barks": {"type": "boolean"},
+                    }},
+                ]},
+            },
+        });
+        let wrong = |arguments: Value| validate_arguments(&schema, &args(arguments));
+        for fine in [
+            json!({"points": [{"x": 1}, {"x": 1.5, "tag": "a"}], "pair": ["a", 1]}),
+            json!({"counts": {"a": 1, "b": 2}, "note": null, "both": "yes"}),
+            json!({"note": "here", "where": "there"}),
+            json!({"where": {"x": 3}, "pet": {"kind": "dog", "barks": true}}),
+        ] {
+            assert_eq!(wrong(fine.clone()), Vec::<String>::new(), "{fine}");
+        }
+        for (arguments, said) in [
+            (
+                json!({"points": [{"x": 1}, {"x": "one"}]}),
+                "argument 'points[1].x' must be number, got str",
+            ),
+            (
+                json!({"points": [{"tag": "a"}]}),
+                "missing required argument 'points[0].x'",
+            ),
+            (
+                json!({"points": [{"x": 1, "y": 2}]}),
+                "unexpected argument 'points[0].y'",
+            ),
+            (
+                json!({"points": [{"x": 1, "tag": "c"}]}),
+                "argument 'points[0].tag' must be one of ['a', 'b'], got 'c'",
+            ),
+            (
+                json!({"points": [{"x": 1}, {"x": 1}, {"x": 1}, {"x": 1}]}),
+                "argument 'points' must have at most 3 items, got 4",
+            ),
+            (
+                json!({"pair": ["a", "b"]}),
+                "argument 'pair[1]' must be integer, got str",
+            ),
+            (
+                json!({"pair": ["a"]}),
+                "argument 'pair' must have 2 items, got 1",
+            ),
+            (
+                json!({"counts": {"a": "many"}}),
+                "argument 'counts.a' must be integer, got str",
+            ),
+            (
+                json!({"note": 3}),
+                "argument 'note' must be string or null, got int",
+            ),
+            // It was meant to be the one that is an object.
+            (
+                json!({"where": {"x": "one"}}),
+                "argument 'where.x' must be number, got str",
+            ),
+            (
+                json!({"where": 3}),
+                "argument 'where' must be object or string, got int",
+            ),
+            (
+                json!({"both": "maybe"}),
+                "argument 'both' must be one of ['yes', 'no'], got 'maybe'",
+            ),
+            // Two are, and this is no cat.
+            (
+                json!({"pet": {"kind": "dog", "barks": "loud"}}),
+                "argument 'pet.barks' must be boolean, got str",
+            ),
+        ] {
+            assert_eq!(wrong(arguments.clone()), [said], "{arguments}");
+        }
+        assert_eq!(
+            wrong(json!({"pet": {"kind": "cow"}}))[0],
+            "missing required argument 'pet.lives'"
+        );
+        let many: Vec<Value> = (0..1_000).map(|_| json!("no point")).collect();
+        let schema = json!({"properties": {"points": {"items": {"type": "integer"}}}});
+        let said = validate_arguments(&schema, &args(json!({"points": many})));
+        assert_eq!(said.len(), MAX_ERRORS);
+    }
+
+    #[test]
+    fn what_a_schema_says_in_words_not_known_here_is_left_to_the_tool() {
+        let schema = json!({
+            "properties": {
+                "a": {"$ref": "https://example.com/a.json"},
+                "b": {"type": "quaternion", "multipleOf": 7},
+                "c": {"$ref": "#/nowhere"},
+                "d": {"items": [{"type": "string"}]},
+                "e": {"type": "object", "patternProperties": {"^x-": {}},
+                      "additionalProperties": false},
+            },
+        });
+        let arguments = json!({"a": 1, "b": 2, "c": 3, "d": [4], "e": {"x-y": 5}, "f": 6});
+        assert_eq!(
+            validate_arguments(&schema, &args(arguments)),
+            Vec::<String>::new()
+        );
+        for nonsense in [
+            json!(null),
+            json!([]),
+            json!({"properties": [], "required": "a"}),
+        ] {
+            let arguments = args(json!({"a": 1}));
+            assert_eq!(
+                validate_arguments(&nonsense, &arguments),
+                Vec::<String>::new()
+            );
+        }
+    }
+
+    /// It takes no more than one hostile server to send one.
+    #[test]
+    fn a_schema_that_goes_round_in_circles_comes_to_an_end() {
+        let schema = json!({
+            "properties": {
+                "a": {"$ref": "#/properties/a"},
+                "b": {"anyOf": [{"$ref": "#/properties/b"}, {"$ref": "#/properties/b"}]},
+                "c": {"allOf": [{"$ref": "#/properties/c"}, {"$ref": "#/properties/c"}]},
+            },
+        });
+        validate_arguments(&schema, &args(json!({"a": 1, "b": 1, "c": 1})));
+
+        // One that a value brings to an end is an ordinary tree.
+        let tree = json!({
+            "$defs": {"Node": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "children": {"type": "array", "items": {"$ref": "#/$defs/Node"}},
+                },
+            }},
+            "properties": {"root": {"$ref": "#/$defs/Node"}},
+        });
+        let arguments =
+            json!({"root": {"name": "a", "children": [{"name": "b", "children": [{"name": 1}]}]}});
+        assert_eq!(
+            validate_arguments(&tree, &args(arguments)),
+            ["argument 'root.children[0].children[0].name' must be string, got int"]
         );
     }
 

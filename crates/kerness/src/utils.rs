@@ -5,8 +5,10 @@
 //! matching is deliberately boundary-aware rather than substring-based, so
 //! `END_SESSION` in prose does not fire on `END_SESSIONS`.
 
-use std::thread::sleep;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
+
+use crate::stream::{pause, stopped};
 
 /// Terminators assumed when a caller supplies none. Order is priority order.
 pub const DEFAULT_TERMINATORS: [&str; 2] = ["CONSENSUS_REACHED", "END_SESSION"];
@@ -52,6 +54,118 @@ pub fn keyword_in_text(text: &str, keyword: &str) -> bool {
         }
     }
     false
+}
+
+/// Whether some line of *text* is *keyword* and nothing else.
+///
+/// Stricter than [`keyword_in_text`], for an agent that does the work as well as
+/// saying when it is done: "I cannot say APPROVED while the tests fail" is not
+/// an approval. Case and the punctuation around it do not matter, because a
+/// model asked for `APPROVED` may well write `**Approved.**`
+pub fn keyword_on_own_line(text: &str, keyword: &str) -> bool {
+    let keyword = bare(keyword);
+    !keyword.is_empty() && text.lines().any(|line| same_word(line, keyword))
+}
+
+/// *text* without the lines that hold one of *keywords* and nothing else.
+pub(crate) fn without_keyword_lines<S: AsRef<str>>(text: &str, keywords: &[S]) -> String {
+    let spoken = |line: &str| {
+        keywords
+            .iter()
+            .map(|keyword| bare(keyword.as_ref()))
+            .any(|keyword| !keyword.is_empty() && same_word(line, keyword))
+    };
+    let kept: Vec<&str> = text.lines().filter(|line| !spoken(line)).collect();
+    kept.join("\n").trim().to_string()
+}
+
+fn bare(text: &str) -> &str {
+    text.trim_matches(|c: char| !is_word_char(c))
+}
+
+fn same_word(line: &str, keyword: &str) -> bool {
+    bare(line).to_lowercase() == keyword.to_lowercase()
+}
+
+/// A number that stands for *parts*, the same in every process and on every
+/// machine. It tells things apart and proves nothing.
+pub(crate) fn fingerprint(parts: &[&str]) -> u64 {
+    // FNV-1a, with a byte between the parts that is in no text.
+    let bytes = parts.iter().flat_map(|part| part.bytes().chain([0xff]));
+    bytes.fold(0xcbf2_9ce4_8422_2325, |mark, byte| {
+        (mark ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// What *mutex* holds, after a panic elsewhere as well: nobody here leaves it
+/// half changed.
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// *text* with every character that would act on a terminal spelled out.
+///
+/// For text somebody else wrote and somebody has to judge: a request may
+/// otherwise move the cursor and write over what it asks for, or turn the
+/// reading direction around. Newlines are spelled out too, so one entry cannot
+/// pass itself off as two.
+pub(crate) fn visible(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() || is_invisible(c) {
+            shown.extend(c.escape_default());
+        } else {
+            shown.push(c);
+        }
+    }
+    shown
+}
+
+/// Characters that change how their neighbours are shown and show nothing
+/// themselves: zero-width ones and the bidirectional controls.
+fn is_invisible(c: char) -> bool {
+    matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+}
+
+/// The one of *known* that *word* was most likely meant to be.
+///
+/// For the "did you mean" of a refusal: a near miss is a slip of a letter or
+/// two, or a name cut short. `None` when nothing is near, because a guess that
+/// is not one sends the reader the wrong way.
+pub(crate) fn closest<'a>(word: &str, known: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    let word = word.to_lowercase();
+    let length = word.chars().count();
+    known
+        .into_iter()
+        .filter_map(|candidate| {
+            let lowered = candidate.to_lowercase();
+            let distance = edits(&word, &lowered);
+            let near = distance <= (length / 3).max(1);
+            let part = length >= 4 && lowered.contains(&word);
+            (near || part).then_some((distance, candidate))
+        })
+        .min_by_key(|(distance, _)| *distance)
+        .map(|(_, candidate)| candidate)
+}
+
+/// How many slips turn *a* into *b*: a letter added, dropped or changed, or two
+/// neighbours swapped.
+fn edits(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut rows: Vec<Vec<usize>> = vec![(0..=b.len()).collect()];
+    for i in 1..=a.len() {
+        let mut row = vec![i];
+        for j in 1..=b.len() {
+            let changed = rows[i - 1][j - 1] + usize::from(a[i - 1] != b[j - 1]);
+            let mut fewest = changed.min(rows[i - 1][j] + 1).min(row[j - 1] + 1);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                fewest = fewest.min(rows[i - 2][j - 2] + 1);
+            }
+            row.push(fewest);
+        }
+        rows.push(row);
+    }
+    rows[a.len()][b.len()]
 }
 
 /// Check for session-ending keywords in orchestrator output.
@@ -175,7 +289,7 @@ fn split_lines_keepends(text: &str) -> Vec<&str> {
 ///
 /// Total attempts are `retries + 1`. Sleeps grow as `backoff_sec * attempt`
 /// unless *interval_sec* pins them to a fixed wait. The last error is returned
-/// when every attempt fails.
+/// when every attempt fails, or nobody wants another one.
 pub fn retry<T, E, F>(
     mut call: F,
     retries: u32,
@@ -191,7 +305,7 @@ where
             Ok(value) => return Ok(value),
             Err(err) => {
                 last = Some(err);
-                if attempt >= retries {
+                if attempt >= retries || stopped() {
                     break;
                 }
                 let wait = match interval_sec {
@@ -199,7 +313,7 @@ where
                     _ => backoff_sec * f64::from(attempt + 1),
                 };
                 if wait > 0.0 {
-                    sleep(Duration::from_secs_f64(wait));
+                    pause(Duration::from_secs_f64(wait));
                 }
             }
         }
@@ -254,6 +368,63 @@ mod tests {
 
         let (_, notes) = parse_memory_markers("@MEMORY:\n");
         assert!(notes.is_empty(), "an empty marker records nothing");
+    }
+
+    #[test]
+    fn the_nearest_word_is_guessed_and_a_far_one_is_not() {
+        let known = ["max_rounds", "max_turns", "terminate_on", "tools"];
+        for (written, meant) in [
+            ("max_round", Some("max_rounds")),
+            ("Max_Turns", Some("max_turns")),
+            ("terminate", Some("terminate_on")),
+            ("tool", Some("tools")),
+            // Two neighbours swapped are one slip, not two.
+            ("otols", Some("tools")),
+            ("rounds", Some("max_rounds")),
+            ("author", None),
+            ("x", None),
+            ("", None),
+        ] {
+            assert_eq!(closest(written, known), meant, "{written:?}");
+        }
+    }
+
+    #[test]
+    fn text_that_would_act_on_a_terminal_is_spelled_out() {
+        assert_eq!(visible("git diff*, naïve ✓"), "git diff*, naïve ✓");
+        assert_eq!(
+            visible("ls\r\x1b[2Krm -rf\nnext\u{202e}"),
+            "ls\\r\\u{1b}[2Krm -rf\\nnext\\u{202e}"
+        );
+    }
+
+    #[test]
+    fn a_keyword_on_its_own_line_is_a_decision_and_one_in_a_sentence_is_not() {
+        for said in [
+            "APPROVED",
+            "Looks right.\n\nAPPROVED\n",
+            "**Approved.**",
+            "`APPROVED`",
+        ] {
+            assert!(keyword_on_own_line(said, "APPROVED"), "{said:?}");
+        }
+        for said in [
+            "I cannot say APPROVED while the tests fail.",
+            "NOT APPROVED",
+            "APPROVED_LATER",
+            "",
+        ] {
+            assert!(!keyword_on_own_line(said, "APPROVED"), "{said:?}");
+        }
+        // A harness may choose a sentence, or something with brackets of its own.
+        assert!(keyword_on_own_line("Verdict: ship it.", "Verdict: ship it"));
+        assert!(keyword_on_own_line("[DONE]", "[DONE]"));
+        assert!(!keyword_on_own_line("---", "--"), "nothing left to compare");
+
+        assert_eq!(
+            without_keyword_lines("All tests pass.\n\n**APPROVED**", &["APPROVED"]),
+            "All tests pass."
+        );
     }
 
     #[test]

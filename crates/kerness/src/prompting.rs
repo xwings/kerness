@@ -148,6 +148,7 @@ pub struct PromptAssembler<'a> {
     memory_writable: bool,
     memory_age_for: Option<AgentAge<'a>>,
     context_for: Option<AgentContext<'a>>,
+    workspace_for: Option<AgentText<'a>>,
 }
 
 impl<'a> PromptAssembler<'a> {
@@ -177,6 +178,7 @@ impl<'a> PromptAssembler<'a> {
             memory_writable: false,
             memory_age_for: None,
             context_for: None,
+            workspace_for: None,
         }
     }
 
@@ -214,12 +216,20 @@ impl<'a> PromptAssembler<'a> {
         self
     }
 
-    /// Render an agent's standing context, or nothing when it has none.
+    /// Say where an agent works and what it may do there.
+    pub fn with_workspace(mut self, workspace_for: impl Fn(&Agent) -> String + 'a) -> Self {
+        self.workspace_for = Some(Box::new(workspace_for));
+        self
+    }
+
+    /// Render an agent's standing context and its workspace, or nothing when it
+    /// has neither.
     fn context_block(&self, agent: &Agent) -> String {
-        let Some(context_for) = &self.context_for else {
-            return String::new();
-        };
-        context_block(&context_for(agent))
+        let context = self.context_for.as_ref();
+        let context = context.map(|context_for| context_block(&context_for(agent)));
+        let workspace = self.workspace_for.as_ref();
+        let workspace = workspace.map(|workspace_for| workspace_for(agent));
+        context.unwrap_or_default() + &workspace.unwrap_or_default()
     }
 
     /// Render an agent's memory with the session's write hint and the file's

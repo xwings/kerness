@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use super::{
     attach_tool_schemas, bearer_headers, chat_completions_payload, post_chat_completions, Provider,
     ProviderBase, ProviderResponse, ReasoningEffort, DEFAULT_BACKOFF_SEC,
-    DEFAULT_REQUEST_TIMEOUT_SEC, DEFAULT_RETRIES, DEFAULT_TEMPERATURE, DEFAULT_TOP_P,
+    DEFAULT_REQUEST_TIMEOUT_SEC, DEFAULT_RETRIES,
 };
 use crate::error::Result;
 use crate::tooling::ToolSpec;
@@ -29,8 +29,9 @@ pub struct OpenRouterConfig {
     /// conversation. Unset leaves the session's own `max_context_tokens` as the
     /// only bound, which is what a caller who has not looked it up should get.
     pub context_window: Option<usize>,
-    pub temperature: f64,
-    pub top_p: f64,
+    /// Sent only when set, as is *top_p*. Reasoning models refuse both.
+    pub temperature: Option<f64>,
+    pub top_p: Option<f64>,
     pub max_tokens: Option<i64>,
     /// Sent as `HTTP-Referer`; one half of what OpenRouter ranks apps by.
     pub app_url: String,
@@ -48,8 +49,8 @@ impl Default for OpenRouterConfig {
             backoff_sec: DEFAULT_BACKOFF_SEC,
             interval_sec: None,
             context_window: None,
-            temperature: DEFAULT_TEMPERATURE,
-            top_p: DEFAULT_TOP_P,
+            temperature: None,
+            top_p: None,
             max_tokens: None,
             app_url: String::new(),
             app_name: String::new(),
@@ -63,8 +64,8 @@ pub struct OpenRouterProvider {
     api_key: String,
     base_url: String,
     timeout_sec: u64,
-    temperature: f64,
-    top_p: f64,
+    temperature: Option<f64>,
+    top_p: Option<f64>,
     max_tokens: Option<i64>,
     app_url: String,
     app_name: String,
@@ -120,7 +121,7 @@ impl Provider for OpenRouterProvider {
             messages,
             self.temperature,
             self.top_p,
-            self.max_tokens,
+            ("max_tokens", self.max_tokens),
         );
         // OpenRouter nests the level rather than taking OpenAI's flat key, and
         // normalizes it onward to whatever the routed model actually wants.
@@ -129,6 +130,13 @@ impl Provider for OpenRouterProvider {
         }
         attach_tool_schemas(&mut payload, self.effective_dialect(), tools);
 
-        post_chat_completions(&self.base_url, payload, &headers, self.timeout_sec, model)
+        post_chat_completions(
+            &self.base,
+            &self.base_url,
+            payload,
+            &headers,
+            self.timeout_sec,
+            model,
+        )
     }
 }

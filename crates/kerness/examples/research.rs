@@ -1,88 +1,41 @@
-//! A research session that keeps notes, and a caller that reads them after.
+//! Research that keeps notes, and that can be interrupted.
 //!
-//! `memory_write` is off by default, which makes a run read-only: the
-//! `write_memory` tool is not offered and `@MEMORY:` notes are dropped. Turning
-//! it on gives the agents one shared Markdown file that outlives the
-//! conversation — the transcript is what was said, the memory is what they
-//! decided was worth keeping.
+//! Two files, for two different things. The notes are what the agents thought
+//! worth keeping: prose that is yours, and that the next run reads as well. The
+//! run file is where this run stands, saved at every step. Stop the program with
+//! Ctrl-C, start it again, and it goes on where it was, without paying twice for
+//! what was said. Delete the file to start over.
 //!
 //! ```sh
-//! OPENROUTER_API_KEY=sk-... cargo run -p kerness --example research
+//! export KERNESS_MODEL=anthropic/claude-opus-5-6 ANTHROPIC_API_KEY=sk-ant-...
+//! cargo run -p kerness --example research
 //! ```
 
-use std::sync::Arc;
-
-use kerness::agent::Agent;
-use kerness::channel::ConsoleChannel;
 use kerness::error::Result;
-use kerness::provider::{OpenRouterConfig, OpenRouterProvider};
 use kerness::session::{Session, SessionConfig};
 
 fn main() -> Result<()> {
-    let api_key = std::env::var("OPENROUTER_API_KEY").unwrap_or_default();
-    if api_key.is_empty() {
-        eprintln!("Set OPENROUTER_API_KEY first.");
-        std::process::exit(1);
-    }
-
-    let provider = Arc::new(OpenRouterProvider::new(OpenRouterConfig {
-        api_key,
-        ..Default::default()
-    }));
-
     let mut session = Session::new(SessionConfig {
         gameplan: "research".to_string(),
-        topic: "What are the implications of quantum computing on current \
-                cryptographic standards?"
-            .to_string(),
-        provider: Some(provider),
-        channel: Some(Arc::new(ConsoleChannel::default())),
-        // The file is yours: free-form prose, read as empty when absent, and
-        // nothing is templated into it on your behalf.
+        topic: "What does quantum computing mean for the cryptography in use today?".to_string(),
         memory: "research-notes.md".to_string(),
+        // Off unless asked for. Without it the agents read the notes and are
+        // offered no way to add to them.
         memory_write: true,
-        // Written after every turn, so an interrupted run resumes instead of
-        // restarting. Delete it to start the topic over.
         session_file: Some("research-run.json".to_string()),
         ..Default::default()
     })?;
 
-    for (name, model, persona) in [
-        ("Dr. Chen", "openai/gpt-4o", "Quantum computing researcher"),
-        (
-            "Prof. Smith",
-            "anthropic/claude-sonnet-4",
-            "Cryptography expert",
-        ),
-        ("Dr. Patel", "openai/gpt-4o", "Cybersecurity policy analyst"),
-    ] {
-        session.add_agent(Agent {
-            persona: Some(persona.to_string()),
-            ..Agent::new(name).with_model(model)
-        })?;
-    }
-    session.add_agent(
-        Agent::new("Lead Researcher")
-            .with_model("openai/gpt-4o")
-            .with_role("orchestrator"),
-    )?;
-
-    session.add_skill("summarize")?;
-    session.add_skill("fact-check")?;
-
     let result = session.run()?;
 
-    println!("\n--- Result ---");
-    println!("Turns:   {}", result.turns_completed);
-    println!("Summary: {}", result.summary());
-
-    // Read from the session rather than from a snapshot taken earlier: the file
-    // is written during the run, so anything captured before it is stale.
-    let notes = session.memory()?;
-    if notes.trim().is_empty() {
-        println!("\nThe agents kept no notes.");
-    } else {
-        println!("\n--- research-notes.md ---\n{notes}");
+    println!("\n--- What holds ---");
+    let findings = result.fields["findings"].as_array();
+    for finding in findings.into_iter().flatten() {
+        println!("- {}", finding.as_str().unwrap_or_default());
     }
+
+    // Asked of the session and not of a copy from before: the agents wrote to it
+    // in the meantime, and what the session came to is in there as well.
+    println!("\n--- research-notes.md ---\n{}", session.memory()?);
     Ok(())
 }

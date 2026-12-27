@@ -17,6 +17,8 @@ mod channel;
 mod convert;
 mod errors;
 mod funcs;
+mod interrupt;
+mod mcp;
 mod memory;
 mod provider;
 mod run;
@@ -25,22 +27,18 @@ mod session;
 mod skill;
 mod types;
 
+use std::ffi::OsString;
+
 use pyo3::prelude::*;
 
-/// Hand the Python-side declarations down, and point the framework at the
-/// assets that ship beside them.
+/// Hand the Python-side declarations down, and route what the framework writes
+/// and requests through the interpreter.
 ///
-/// Called once by `kerness/__init__.py`, which is the only place that knows
-/// where the package was installed.
+/// Called once by `kerness/__init__.py`.
 #[pyfunction]
-fn bootstrap(
-    exceptions: &Bound<'_, PyAny>,
-    dialect: &Bound<'_, PyAny>,
-    assets_root: &str,
-) -> PyResult<()> {
+fn bootstrap(exceptions: &Bound<'_, PyAny>, dialect: &Bound<'_, PyAny>) -> PyResult<()> {
     errors::register(exceptions)?;
     types::register_dialect(dialect);
-    kerness::assets::set_root(assets_root);
     provider::install_transport();
     channel::install_console_writer();
     channel::install_logger();
@@ -48,10 +46,18 @@ fn bootstrap(
     Ok(())
 }
 
+/// The `kerness` command on *args*, without the name of the program. Returns
+/// the exit code.
+#[pyfunction]
+fn cli_main(py: Python<'_>, args: Vec<OsString>) -> i32 {
+    py.allow_threads(|| kerness::cli::main(args))
+}
+
 #[pymodule]
 fn _core(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("VERSION", kerness::VERSION)?;
     module.add_function(wrap_pyfunction!(bootstrap, module)?)?;
+    module.add_function(wrap_pyfunction!(cli_main, module)?)?;
     module.add_function(wrap_pyfunction!(access::prompt_on_console, module)?)?;
     module.add_function(wrap_pyfunction!(provider::http_post_json, module)?)?;
     module.add_function(wrap_pyfunction!(
@@ -74,6 +80,7 @@ fn _core(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<types::PyPersonaConfig>()?;
     module.add_class::<types::PyRoleConfig>()?;
     module.add_class::<types::PySkillConfig>()?;
+    module.add_class::<types::PyAccessSpec>()?;
     module.add_class::<types::PyOrchestratorSpec>()?;
     module.add_class::<types::PyParticipantSpec>()?;
     module.add_class::<types::PyAgentsSpec>()?;
@@ -81,6 +88,7 @@ fn _core(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<types::PyLoopSpec>()?;
     module.add_class::<types::PyResultField>()?;
     module.add_class::<types::PyHarnessSpec>()?;
+    module.add_class::<mcp::PyMcpServer>()?;
     module.add_class::<types::PyPermitted>()?;
     module.add_class::<types::PyGameplanConfig>()?;
     module.add_class::<provider::PyProviderCore>()?;
